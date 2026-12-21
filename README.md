@@ -1,5 +1,7 @@
 # KataGo
 
+[FastCUDA · 围棋 TF3 三卡实测与配置](docs/fastcuda-20261221/README.md) · 2026-12-21
+
 - [KataGo](#katago)
   - [Overview](#overview)
   - [Training History and Research and Docs](#training-history-and-research-and-docs)
