@@ -563,6 +563,9 @@ string GTPConfig::makeConfig(
 #ifdef USE_CUDA_BACKEND
         replacement += "cudaDeviceToUseThread" + Global::intToString(threadIdx) + " = " + Global::intToString(deviceIdxs[i]) + "\n";
 #endif
+#ifdef USE_FASTCUDA_BACKEND
+        replacement += "fastcudaDeviceToUseThread" + Global::intToString(threadIdx) + " = " + Global::intToString(deviceIdxs[i]) + "\n";
+#endif
 #ifdef USE_TENSORRT_BACKEND
         replacement += "trtDeviceToUseThread" + Global::intToString(threadIdx) + " = " + Global::intToString(deviceIdxs[i]) + "\n";
 #endif

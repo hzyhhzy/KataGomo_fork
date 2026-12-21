@@ -38,6 +38,7 @@ PrintTreeOptions Setup::loadLogSearchTreeOptions(ConfigParser& cfg) {
 std::vector<std::string> Setup::getBackendPrefixes() {
   std::vector<std::string> prefixes;
   prefixes.push_back("cuda");
+  prefixes.push_back("fastcuda");
   prefixes.push_back("trt");
   prefixes.push_back("metal");
   prefixes.push_back("opencl");
@@ -88,6 +89,8 @@ NNEvaluator* Setup::initializeNNEvaluator(
 static string getCurrentBackendPrefix() {
   #if defined(USE_CUDA_BACKEND)
   return "cuda";
+  #elif defined(USE_FASTCUDA_BACKEND)
+  return "fastcuda";
   #elif defined(USE_TENSORRT_BACKEND)
   return "trt";
   #elif defined(USE_METAL_BACKEND)

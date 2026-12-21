@@ -437,6 +437,9 @@ int MainCmds::benchmark(const vector<string>& args) {
   if(nnEval->getUsingFP16Mode() == enabled_t::False)
     cout << "If you have a strong GPU capable of FP16 tensor cores (e.g. RTX2080) setting this to true may give a large performance boost." << endl;
 #endif
+#ifdef USE_FASTCUDA_BACKEND
+  cout << "You are currently using the FastCUDA (SM 8.6 / SM 8.9 / SM 12.0 INT8+FP16+MXFP8) version of KataGo." << endl;
+#endif
 #ifdef USE_TENSORRT_BACKEND
   cout << "Your GTP config is currently set to trtUseFP16 = " << nnEval->getUsingFP16Mode().toString() << endl;
   if(nnEval->getUsingFP16Mode() == enabled_t::False)
@@ -587,7 +590,7 @@ static void respawnEigenServerThreadsForNumThreads(NNEvaluator* nnEval, Logger& 
   logger.setDisabled(false);
 }
 
-#if defined(USE_CUDA_BACKEND) || defined(USE_ROCM_BACKEND)
+#if defined(USE_CUDA_BACKEND) || defined(USE_FASTCUDA_BACKEND) || defined(USE_ROCM_BACKEND)
 static void respawnServerThreadsWithGpuIdxs(
   NNEvaluator* nnEval, Logger& logger, const SearchParams& params, const CompactSgf& sgf, const vector<int>& gpuIdxByServerThread
 ) {
@@ -632,8 +635,8 @@ static ExtraGpuTuneResult doExtraGpuTuning(
   ExtraGpuTuneResult out;
   out.origGpuIdxByServerThread = nnEval->getGpuIdxByServerThread();
 
-#if !(defined(USE_CUDA_BACKEND) || defined(USE_ROCM_BACKEND))
-  // The server thread test is only supported and measured for the CUDA and ROCm backends.
+#if !(defined(USE_CUDA_BACKEND) || defined(USE_FASTCUDA_BACKEND) || defined(USE_ROCM_BACKEND))
+  // The server thread test is only supported and measured for the CUDA, FastCUDA, and ROCm backends.
   testServerThreads = false;
   (void)logger;
 #endif
@@ -673,7 +676,7 @@ static ExtraGpuTuneResult doExtraGpuTuning(
 
   PlayUtils::BenchmarkResults doubledResult;
   bool usingDoubled = false;
-#if defined(USE_CUDA_BACKEND) || defined(USE_ROCM_BACKEND)
+#if defined(USE_CUDA_BACKEND) || defined(USE_FASTCUDA_BACKEND) || defined(USE_ROCM_BACKEND)
   if(testServerThreads) {
     cout << "Testing 2 NN server threads per GPU. This also uses more GPU memory, since each server thread keeps its own copy of the neural net:" << endl;
     vector<int> doubledGpuIdxs;
@@ -730,6 +733,8 @@ static void printExtraGpuTuningAdvice(ConfigParser& cfg, const ExtraGpuTuneResul
   // Only used for the server thread advice, which only triggers on the CUDA and ROCm backends.
 #if defined(USE_CUDA_BACKEND)
   const string deviceKeyPrefix = "cuda";
+#elif defined(USE_FASTCUDA_BACKEND)
+  const string deviceKeyPrefix = "fastcuda";
 #elif defined(USE_ROCM_BACKEND)
   const string deviceKeyPrefix = "rocm";
 #else
@@ -1336,7 +1341,7 @@ int MainCmds::genconfig(const vector<string>& args, const string& firstCommand) 
     }
 
     bool testServerThreads = true;
-#if defined(USE_CUDA_BACKEND) || defined(USE_ROCM_BACKEND)
+#if defined(USE_CUDA_BACKEND) || defined(USE_FASTCUDA_BACKEND) || defined(USE_ROCM_BACKEND)
     {
       cout << endl;
       string prompt =

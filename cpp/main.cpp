@@ -284,6 +284,8 @@ int Version::getBackendCodeForTrainingData() {
   return 7;
 #elif defined(USE_DUMMY_BACKEND)
   return 8;
+#elif defined(USE_FASTCUDA_BACKEND)
+  return 9;
 #else
   #error "No training data backend code for this backend, add one to Version::getBackendCodeForTrainingData"
 #endif
@@ -296,6 +298,13 @@ string Version::getKataGoVersionFullInfo() {
   out << "Compile Time: " << __DATE__ << " " << __TIME__ << endl;
 #if defined(USE_CUDA_BACKEND)
   out << "Using CUDA backend" << endl;
+#if defined(CUDA_TARGET_VERSION)
+#define STRINGIFY(x) #x
+#define STRINGIFY2(x) STRINGIFY(x)
+  out << "Compiled with CUDA version " << STRINGIFY2(CUDA_TARGET_VERSION) << endl;
+#endif
+#elif defined(USE_FASTCUDA_BACKEND)
+  out << "Using FastCUDA backend (SM 8.6 / SM 8.9 / SM 12.0)" << endl;
 #if defined(CUDA_TARGET_VERSION)
 #define STRINGIFY(x) #x
 #define STRINGIFY2(x) STRINGIFY(x)
@@ -344,6 +353,8 @@ string Version::getGitRevisionWithBackend() {
 
 #if defined(USE_CUDA_BACKEND)
   s += "-cuda";
+#elif defined(USE_FASTCUDA_BACKEND)
+  s += "-fastcuda";
 #elif defined(USE_TENSORRT_BACKEND)
   s += "-trt";
 #elif defined(USE_ROCM_BACKEND)
