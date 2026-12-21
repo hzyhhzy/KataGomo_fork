@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -23,35 +24,63 @@ enum class FastCudaMode {
 const char* modeToString(FastCudaMode mode);
 FastCudaMode parseModeString(const std::string& s, bool& ok);
 
+// C is the inner width and F is the FFN width.
 struct HostInnerLayerDesc {
-  std::vector<float> norm1Gamma; // [384]
+  std::vector<float> norm1Gamma; // [C]
   float norm1Eps = 1e-6f;
-  std::vector<float> norm2Gamma; // [384]
+  std::vector<float> norm2Gamma; // [C]
   float norm2Eps = 1e-6f;
 
   // Row-major [outC, inC] FP32 weights (transposed from KataGo's [inC, outC])
-  std::vector<float> wQkv;   // [1152, 384]
-  std::vector<float> wOut;   // [384, 384]
-  std::vector<float> wUg;    // [2304, 384] (0..1151 = linear1, 1152..2303 = linearGate)
-  std::vector<float> wDown;  // [384, 1152]
+  std::vector<float> wQkv;   // [3*C, C]
+  std::vector<float> wOut;   // [C, C]
+  std::vector<float> wUg;    // [2*F, C] (linear1 followed by linearGate)
+  std::vector<float> wDown;  // [C, F]
 
-  // Precomputed 19x19 2D RoPE [H=12, S=361, 16, 2] (cos, sin)
+  // Precomputed 19x19 2D RoPE [H=C/32, S=361, 16, 2] (cos, sin)
   std::vector<float> ropeCosSin19;
 };
 
 struct HostOuterBlockDesc {
-  std::vector<float> preScale;  // [768] merged preBN scale
-  std::vector<float> preBias;   // [768] merged preBN bias
+  std::vector<float> preScale;  // [2*C] merged preBN scale
+  std::vector<float> preBias;   // [2*C] merged preBN bias
   int preAct = 3;
-  std::vector<float> wPre;      // [384, 768] row-major [outC, inC]
+  std::vector<float> wPre;      // [C, 2*C] row-major [outC, inC]
 
-  std::vector<HostInnerLayerDesc> inner; // 3 layers for nbt3
+  std::vector<HostInnerLayerDesc> inner;
 
-  std::vector<float> postScale; // [384] merged postBN scale
-  std::vector<float> postBias;  // [384] merged postBN bias
+  std::vector<float> postScale; // [C] merged postBN scale
+  std::vector<float> postBias;  // [C] merged postBN bias
   int postAct = 3;
-  std::vector<float> wPost;     // [768, 384] row-major [outC, inC]
+  std::vector<float> wPost;     // [2*C, C] row-major [outC, inC]
 };
+
+// Inner index masks repeat within each nested block. A zero-initialized
+// policy uses dynamic INT8 scales throughout. No activation calibration.
+struct ProjectionPolicy {
+  unsigned staticOut = 0;
+  unsigned fp8Out = 0;
+  unsigned fp8Ug = 0;
+  unsigned fp8Down = 0;
+  float clip = 4.0f;
+  bool fitDown = false;
+};
+
+#ifdef KATAGO_FASTCUDA
+struct Stack;
+struct StackPlan {
+  int channels;
+  int ffn;
+  int sm;
+  bool nested;
+  ProjectionPolicy policy;
+};
+
+bool supportsE4M3();
+int stackFfnWidth(int channels, int ffn);
+std::shared_ptr<Stack> uploadStack(
+  const StackPlan& plan, const std::vector<HostOuterBlockDesc>& blocks, cudaStream_t stream);
+#endif
 
 struct HostModelData {
   // Unique identity token for sharing device weights across streams on the same GPU

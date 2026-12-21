@@ -1116,16 +1116,9 @@ void customCudaAddTensorInplace(float* buf, const float* biases, int nSize, cuda
   addTensorInplaceKernel<<<numBlocks, blockSize, 0, stream>>>(buf,biases,nSize);
 }
 
-#ifdef KATAGO_GPU_HIP
+#if defined(KATAGO_GPU_HIP) || defined(KATAGO_FASTCUDA)
 //--------------------------------------------------------------------------------------------------------------
-// ROCm-only: batched 2D transpose between NCHW and NHWC layouts.
-//
-// cuDNN convolutions accept different layouts for the input and output tensors, so the CUDA
-// backend can feed its NCHW-laid-out input buffer directly to an NHWC-mode initial convolution.
-// MIOpen requires all tensors of a convolution to share one layout, so the ROCm backend instead
-// converts the uploaded input tensor on-device to the model's layout before the initial
-// convolution when the two differ. Only the initial convolution's input ever needs this.
-//
+// Transpose the uploaded input before the first convolution when needed.
 // out[n][b][a] = in[n][a][b]. For NCHW->NHWC call with (a=C, b=HW), for NHWC->NCHW with (a=HW, b=C).
 // Besides the input planes, this also transposes the output of a conv re-expressed as NCHW (see
 // ConvLayer::useNchwFallback), e.g. a 512-channel trunk, so it is tiled through shared memory to
@@ -1179,7 +1172,7 @@ void customCudaCopyNHWCtoNCHW(const half* in, half* out, int nSize, int cSize, i
   applyBatchedTranspose2D(in, out, nSize, xySize, cSize, "customCudaCopyNHWCtoNCHW", stream);
 }
 
-#endif  // KATAGO_GPU_HIP
+#endif  // KATAGO_GPU_HIP || KATAGO_FASTCUDA
 
 //--------------------------------------------------------------------------------------------------------------
 // Whether the half-precision kernel bodies in this file were compiled with real implementations.

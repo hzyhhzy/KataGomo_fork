@@ -1,3 +1,7 @@
+#ifdef KATAGO_FASTCUDA
+#include "fastcuda_dispatch.h"
+#include "fastcuda_matmul.h"
+#endif
 // KataGo GPU neural net backend implementation shared between the CUDA backend
 // (cudabackend.cpp, compiled as host C++ against cuDNN/cuBLAS) and the ROCm backend
 // (rocmbackend.cpp, compiled by hip clang against MIOpen/hipBLAS). This file is never compiled
@@ -539,12 +543,20 @@ static SharedDeviceBuf mallocAndCopyToDeviceMaybeShared(
 
 #ifdef KATAGO_GPU_CUDA
 struct CudaHandles {
+#ifdef KATAGO_FASTCUDA
+  fc::Profile fastProfile = fc::Profile::Native;
+  bool hasFastStack = false;
+  bool hasGQA = false;
+#endif
   // All kernels, library calls, and inference-time transfers for this handle are issued on this
   // stream, so that multiple NN server threads on one GPU can overlap. The constructor body
   // binds the cublas and cudnn handles to it.
   OwnedComputeStream stream;
   OwnedCublasHandle cublas;
   OwnedCudnnHandle cudnn;
+#ifdef KATAGO_FASTCUDA
+  fc::TokenGemms tokenGemms;
+#endif
   const int majorComputeCapability;
   const int minorComputeCapability;
   std::unique_ptr<SDPAGraphCache> sdpaCache;
@@ -1269,6 +1281,9 @@ struct ConvLayer {
   bool use1x1Matmul;
   int matmulSpatialSize;
   SharedDeviceBuf matmulWeightBuf;
+#ifdef KATAGO_FASTCUDA
+  fc::TokenGemms::Plan* tokenPlan = nullptr;
+#endif
   bool usingFP16;
 
   ConvLayer() = delete;
@@ -1321,6 +1336,10 @@ struct ConvLayer {
     matmulSpatialSize = use1x1Matmul ? (manager->nnYLen * manager->nnXLen) : 0;
 
     if(use1x1Matmul) {
+#ifdef KATAGO_FASTCUDA
+      if(useFP16)
+        tokenPlan = cudaHandles->tokenGemms.prepare(inChannels,outChannels);
+#endif
       // 1x1 conv weights are [outC, inC]. cuBLAS GEMM wants column-major, i.e. [inC, outC] in row-major notation.
       // So transpose. No cuDNN objects are built.
       vector<float> wT((size_t)inChannels * outChannels);
@@ -1520,6 +1539,11 @@ struct ConvLayer {
           &beta, (float*)outputBuf, outChannels));
       }
       else {
+#ifdef KATAGO_FASTCUDA
+        if((cudaHandles->hasFastStack || cudaHandles->hasGQA) &&
+           cudaHandles->tokenGemms.apply(tokenPlan,tokens,matmulWeightBuf.buf,inputBuf,outputBuf,accumulate,cudaHandles->stream))
+          return;
+#endif
         const half alpha = __float2half(1.0f);
         const half beta = __float2half(accumulate ? 1.0f : 0.0f);
         CUBLAS_ERR(name.c_str(),cublasHgemm(
@@ -2166,6 +2190,9 @@ struct MatMulLayer {
   const int outChannels;
   const bool usingFP16;
   SharedDeviceBuf matBuf;
+#ifdef KATAGO_FASTCUDA
+  fc::TokenGemms::Plan* tokenPlan = nullptr;
+#endif
   // ROCm only: an additional out-major ([outC][inC]) copy of the weights for the fused GEMM kernels
   // via rocmTokenGemmFusedOrHipblas. Uploaded for layers that multiply over all board positions
   // (tokenGemm) when the fused GEMM kernels are enabled. matBuf stays for hipBLAS, which wins on
@@ -2190,6 +2217,10 @@ struct MatMulLayer {
     usingFP16(useFP16)
   {
     if(inChannels > 0 && outChannels > 0) {
+#ifdef KATAGO_FASTCUDA
+      if(tokenGemm && useFP16)
+        tokenPlan = cudaHandles->tokenGemms.prepare(inChannels,outChannels);
+#endif
       testAssert(desc->weights.size() == inChannels * outChannels);
       matBuf = mallocAndCopyToDeviceMaybeShared(
         name,
@@ -2305,6 +2336,11 @@ struct MatMulLayer {
       //documents). There hipblasGemmEx has no spelling that takes hipblasComputeType_t at all, so
       //keep the FP16-compute path: correct, just less accurate and slower.
       testAssert(rowSumSqOut == nullptr);
+#ifdef KATAGO_FASTCUDA
+      if((cudaHandles->hasFastStack || cudaHandles->hasGQA) &&
+         cudaHandles->tokenGemms.apply(tokenPlan,batchSize,matBuf.buf,inputBuf,outputBuf,accumulate,cudaHandles->stream))
+        return;
+#endif
       const cublas_half_t* alpha = (const cublas_half_t*)scratch->oneBuf;
       const cublas_half_t* beta = (const cublas_half_t*)(accumulate ? scratch->oneBuf : scratch->zeroBuf);
       CUBLAS_ERR(name.c_str(),cublasHgemm(
@@ -2376,6 +2412,12 @@ static void applySharedInputStridedMatMuls(
   int outputLd,
   int count
 ) {
+#ifdef KATAGO_FASTCUDA
+  if(usingFP16 && outputLd == outChannels && (cudaHandles->hasFastStack || cudaHandles->hasGQA) &&
+     cudaHandles->tokenGemms.applyPacked(inChannels,outChannels,batchSize,count,packedWeights,inputBuf,
+                                         outputBuf,outputStrideElts,cudaHandles->stream))
+    return;
+#endif
   const long long weightStrideElts = (long long)inChannels * outChannels;
   if(!usingFP16) {
     const float alpha = 1.0f;
@@ -2752,6 +2794,11 @@ struct GlobalPoolingResidualBlock {
 //------------------------------------------------------------------------------
 
 struct BlockStack {
+#ifdef KATAGO_FASTCUDA
+  // Local implementation detail. Never serialized as a model block kind.
+  static constexpr int FAST_STACK_KIND = -1;
+  using FastStack = std::shared_ptr<fc::Stack>;
+#endif
   const int numBlocks;
   const int trunkNumChannels;
   const int nnXLen;
@@ -3269,6 +3316,14 @@ struct TransformerAttentionBlock {
     if(!useNHWC) {
       throw StringError("Transformer blocks with NCHW layout are not yet supported by the " KATAGO_GPU_BACKEND_NAME " backend");
     }
+#ifdef KATAGO_FASTCUDA
+    if(numHeads != numKVHeads)
+      cudaHandles->hasGQA = true;
+    if(useFP16 && (useCombinedQKV || sameQKVShapes)) {
+      const int n = desc->qProj.outChannels + (useCombinedQKV ? desc->kProj.outChannels + desc->vProj.outChannels : 0);
+      cudaHandles->tokenGemms.prepare(inChannels,n);
+    }
+#endif
     // The Q, K, and V slices of the packed projection buffer must be 16-byte aligned for the
     // attention implementations, which holds whenever each projection's total channel count is
     // a multiple of 8. Enforced rather than handled: no real model comes close to violating it
@@ -3373,6 +3428,14 @@ struct TransformerAttentionBlock {
       qProj = std::make_unique<MatMulLayer>(cudaHandles, &desc->qProj, useFP16);
       kProj = std::make_unique<MatMulLayer>(cudaHandles, &desc->kProj, useFP16);
       vProj = std::make_unique<MatMulLayer>(cudaHandles, &desc->vProj, useFP16);
+#ifdef KATAGO_FASTCUDA
+      // These projections, too, run over every board position. In particular
+      // GQA can use three different widths instead of the packed QKV path.
+      if(useFP16) {
+        for(MatMulLayer* layer : {qProj.get(), kProj.get(), vProj.get()})
+          layer->tokenPlan = cudaHandles->tokenGemms.prepare(layer->inChannels,layer->outChannels);
+      }
+#endif
     }
     if(useRope) {
       ropeNumPairs = qHeadDim / 2;
@@ -4125,6 +4188,10 @@ struct TransformerFFNBlock {
     testAssert(desc->linearGate.outChannels == desc->linear1.outChannels);
     testAssert(desc->linear1.inChannels == numChannels);
     testAssert(desc->linear1.outChannels == ffnChannels);
+#ifdef KATAGO_FASTCUDA
+    if(useFP16)
+      cudaHandles->tokenGemms.prepare(numChannels,ffnChannels);
+#endif
 #if defined(KATAGO_GPU_CUDA) && defined(USE_CUTLASS_FUSED_FFN)
     if(cudaHandles->fusedFFNEnabled && useFP16) {
       usingFusedFFN = CudaFusedFFN::supportsShape(ffnChannels, numChannels);
@@ -4404,6 +4471,21 @@ BlockStack::BlockStack(
 {
   testAssert(numBlocks == descBlocks.size());
   for(int i = 0; i<numBlocks; i++) {
+#ifdef KATAGO_FASTCUDA
+    if(useFP16 && useNHWC && nnX == 19 && nnY == 19 && cudaHandles->fastProfile != fc::Profile::Native) {
+      int consumed = 0;
+      auto stack = fc::makeStack(
+        cudaHandles->fastProfile, 10*cudaHandles->majorComputeCapability + cudaHandles->minorComputeCapability,
+        trunkChannels, descBlocks, i, consumed, cudaHandles->stream, cudaHandles->hasFastStack ? nullptr : cudaHandles->logger);
+      if(stack) {
+        testAssert(consumed > 0 && consumed <= numBlocks-i);
+        blocks.emplace_back(FAST_STACK_KIND,make_unique_void(new FastStack(std::move(stack))));
+        cudaHandles->hasFastStack = true;
+        i += consumed-1;
+        continue;
+      }
+    }
+#endif
     if(descBlocks[i].first == ORDINARY_BLOCK_KIND) {
       ResidualBlockDesc* blockDesc = (ResidualBlockDesc*)descBlocks[i].second.get();
       unique_ptr_void blockPtr = make_unique_void(
@@ -4493,6 +4575,13 @@ size_t BlockStack::requiredWorkspaceBytes(
   size_t b;
 
   for(int i = 0; i<blocks.size(); i++) {
+#ifdef KATAGO_FASTCUDA
+    if(blocks[i].first == FAST_STACK_KIND) {
+      const auto& stack = *static_cast<const FastStack*>(blocks[i].second.get());
+      bytes = std::max(bytes,fc::workspaceBytes(*stack,batchSize));
+      continue;
+    }
+#endif
     if(blocks[i].first == ORDINARY_BLOCK_KIND) {
       ResidualBlock* block = (ResidualBlock*)blocks[i].second.get();
       b = block->requiredWorkspaceBytes(cudaHandles,batchSize);
@@ -4593,6 +4682,16 @@ void BlockStack::apply(
 #endif
     trunkScratchHoldsNorm = false;
 
+#ifdef KATAGO_FASTCUDA
+    if(blocks[i].first == FAST_STACK_KIND) {
+      flushPendingDelta();
+      const auto& stack = *static_cast<const FastStack*>(blocks[i].second.get());
+      testAssert(workspaceBytes >= fc::workspaceBytes(*stack,batchSize));
+      fc::evaluateStack(*stack,cudaHandles->stream,batchSize,trunkBuf,maskBuf,workspaceBuf);
+      CUDA_ERR("BlockStack::evaluateStack",cudaPeekAtLastError());
+      continue;
+    }
+#endif
     if(blocks[i].first == ORDINARY_BLOCK_KIND) {
       flushPendingDelta();
       trunkRowSumSq.valid = false;
@@ -4789,10 +4888,9 @@ struct Trunk {
   const int nnYLen;
   const bool usingFP16;
   const bool usingNHWC;
-#ifdef KATAGO_GPU_HIP
-  // MIOpen (unlike cuDNN) requires the input and output tensors of a convolution to share one
-  // layout, so when the layout the CPU wrote the input in differs from the layout the model runs
-  // in, the input is converted on-device before the initial convolution (see apply).
+#if defined(KATAGO_GPU_HIP) || defined(KATAGO_FASTCUDA)
+  // MIOpen requires matching layouts. Some cuDNN versions also reject a
+  // mixed NCHW / NHWC stem on transformer networks (e.g. C=22 -> 384).
   const bool inputsRequireLayoutConversion;
 #endif
 
@@ -4826,7 +4924,7 @@ struct Trunk {
     nnYLen(nnY),
     usingFP16(useFP16),
     usingNHWC(useNHWC),
-#ifdef KATAGO_GPU_HIP
+#if defined(KATAGO_GPU_HIP) || defined(KATAGO_FASTCUDA)
     inputsRequireLayoutConversion(inputsUseNHWC != useNHWC),
 #endif
     blocks(cudaHandles,manager,desc->numBlocks,desc->trunkNumChannels,desc->blocks,nnX,nnY,useFP16,useNHWC),
@@ -4842,13 +4940,10 @@ struct Trunk {
     CudaUtils::checkBufferSize(maxBatchSize,nnXLen,nnYLen,regularNumChannels);
     CudaUtils::checkBufferSize(maxBatchSize,nnXLen,nnYLen,gpoolNumChannels);
 
-#ifdef KATAGO_GPU_CUDA
-    initialConv = std::make_unique<ConvLayer>(cudaHandles,manager,&desc->initialConv,useFP16,inputsUseNHWC,useNHWC);
-#else  // KATAGO_GPU_HIP
-    // The initial conv's input descriptor uses the model's layout, not the CPU-side input layout:
-    // if the two differ, apply() converts the input on-device first (MIOpen cannot do the
-    // conversion inside the convolution the way cuDNN does with mixed input/output descriptors).
+#if defined(KATAGO_GPU_HIP) || defined(KATAGO_FASTCUDA)
     initialConv = std::make_unique<ConvLayer>(cudaHandles,manager,&desc->initialConv,useFP16,useNHWC,useNHWC);
+#else
+    initialConv = std::make_unique<ConvLayer>(cudaHandles,manager,&desc->initialConv,useFP16,inputsUseNHWC,useNHWC);
 #endif
     initialMatMul = std::make_unique<MatMulLayer>(cudaHandles,&desc->initialMatMul,useFP16);
     if(desc->metaEncoderVersion > 0) {
@@ -4911,18 +5006,11 @@ struct Trunk {
 
     SizedBuf<void*> trunkScratch(scratch->allocator, scratch->getBufSizeXY(trunkNumChannels));
 
-#ifdef KATAGO_GPU_CUDA
-    //Feed the conv into trunkScratch.buf, not trunkBuf
-    initialConv->apply(cudaHandles,scratch,batchSize,false,inputBuf,trunkScratch.buf,workspaceBuf,workspaceBytes);
-#else  // KATAGO_GPU_HIP
-    // Convert the input tensor to the model's layout if the CPU wrote it in the other one.
-    // Every other consumer of inputBuf (mask extraction) is layout-independent, so only the
-    // initial conv's input needs this. See inputsRequireLayoutConversion.
-    SizedBuf<void*> inputConverted(
-      scratch->allocator,
-      inputsRequireLayoutConversion ? scratch->getBufSizeXY(initialConv->inChannels) : 1);
-    void* initialConvInput = inputBuf;
+#if defined(KATAGO_GPU_HIP) || defined(KATAGO_FASTCUDA)
+    // Mask extraction already used the input's original layout. Only the
+    // initial convolution needs the converted buffer.
     if(inputsRequireLayoutConversion) {
+      SizedBuf<void*> inputConverted(scratch->allocator, scratch->getBufSizeXY(initialConv->inChannels));
       int inChannels = initialConv->inChannels;
       int xySize = nnXLen * nnYLen;
       if(usingNHWC) {
@@ -4937,13 +5025,12 @@ struct Trunk {
         else
           customCudaCopyNHWCtoNCHW((const half*)inputBuf,(half*)inputConverted.buf,batchSize,inChannels,xySize,cudaHandles->stream);
       }
-      CUDA_ERR(name.c_str(),hipPeekAtLastError());
-      initialConvInput = inputConverted.buf;
+      CUDA_ERR(name.c_str(),cudaPeekAtLastError());
+      initialConv->apply(cudaHandles,scratch,batchSize,false,inputConverted.buf,trunkScratch.buf,workspaceBuf,workspaceBytes);
     }
-
-    //Feed the conv into trunkScratch.buf, not trunkBuf
-    initialConv->apply(cudaHandles,scratch,batchSize,false,initialConvInput,trunkScratch.buf,workspaceBuf,workspaceBytes);
+    else
 #endif
+      initialConv->apply(cudaHandles,scratch,batchSize,false,inputBuf,trunkScratch.buf,workspaceBuf,workspaceBytes);
 
     #ifdef DEBUG_INTERMEDIATE_VALUES
     CudaUtils::debugPrint3D(string("After initial conv"), trunkScratch.buf, batchSize, trunkNumChannels, nnXLen*nnYLen, usingNHWC, usingFP16);
@@ -5747,6 +5834,10 @@ struct Buffers {
 
 #ifdef KATAGO_GPU_CUDA
 struct ComputeContext {
+#ifdef KATAGO_FASTCUDA
+  fc::Profile fastProfile = fc::Profile::Native;
+  std::shared_ptr<fc::b11::ComputeContext> b11;
+#endif
   int nnXLen;
   int nnYLen;
   enabled_t useFP16Mode;
@@ -5821,7 +5912,7 @@ ComputeContext* NeuralNet::createComputeContext(
   (void)homeDataDirOverride;
   (void)loadedModel;
 
-  ComputeContext* context = new ComputeContext();
+  auto context = std::make_unique<ComputeContext>();
   context->nnXLen = nnXLen;
   context->nnYLen = nnYLen;
   context->useFP16Mode = useFP16Mode;
@@ -5847,7 +5938,15 @@ ComputeContext* NeuralNet::createComputeContext(
     cfg.contains("cudaUseCudaGraphs") ? cfg.getEnabled("cudaUseCudaGraphs") : enabled_t::Auto;
   context->mmaAttentionFP16Accum =
     cfg.contains("cudaMmaAttentionFP16Accum") ? cfg.getBool("cudaMmaAttentionFP16Accum") : true;
-  return context;
+#if defined(KATAGO_FASTCUDA) && !defined(DEBUG_INTERMEDIATE_VALUES)
+  if(loadedModel != NULL && useFP16Mode != enabled_t::False &&
+     context->useMmaAttentionMode != enabled_t::False && context->mmaAttentionFP16Accum) {
+    context->fastProfile = fc::selectProfile(loadedModel->modelDesc,nnXLen,nnYLen,cfg);
+    if(context->fastProfile == fc::Profile::TF3_768)
+      context->b11 = fc::b11::prepare(loadedModel->modelDesc,gpuIdxs,nnXLen,nnYLen,logger,cfg);
+  }
+#endif
+  return context.release();
 }
 #else  // KATAGO_GPU_HIP
 ComputeContext* NeuralNet::createComputeContext(
@@ -5988,6 +6087,9 @@ static bool cudaGraphsOnByDefault(int majorComputeCapability, int minorComputeCa
 #endif
 
 struct ComputeHandle {
+#ifdef KATAGO_FASTCUDA
+  std::shared_ptr<fc::b11::Worker> b11;
+#endif
   std::unique_ptr<CudaHandles> cudaHandles;
   std::unique_ptr<Model> model;
   std::unique_ptr<ScratchBuffers> scratch;
@@ -6024,6 +6126,16 @@ struct ComputeHandle {
     usingNHWC(useNHWC),
     gpuIdx(gpuIdx_)
   {
+#ifdef KATAGO_FASTCUDA
+    const fc::Profile profile = useFP16 && useNHWC && fc::supportsFastKernels(majorComputeCapability,minorComputeCapability)
+      ? context->fastProfile : fc::Profile::Native;
+    if(logger)
+      logger->write(string("FastCUDA profile: ") + fc::profileName(profile));
+    if(profile == fc::Profile::TF3_768) {
+      b11 = fc::b11::createWorker(*context->b11,logger,maxBatchSize,requireExactNNLen,inputsUseNHWC,gpuIdx);
+      return;
+    }
+#endif
     // See ForwardGraphCache. On CUDA, building a handle does not synchronize the whole device, so
     // construction runs without the lock. Only the release of a partly built handle after an
     // exception takes it, since that destroys the cuBLAS handle.
@@ -6044,6 +6156,11 @@ struct ComputeHandle {
     // Must be set before building the model: ConvLayer reads it at construction to pick the 1x1 conv path,
     // and the weight-owning layers read shareModelWeights at construction.
     cudaHandles->logger = logger;
+#ifdef KATAGO_FASTCUDA
+    cudaHandles->fastProfile = profile;
+    if(profile == fc::Profile::Generic && nnXLen == 19 && nnYLen == 19)
+      cudaHandles->tokenGemms.enable(maxBatchSize);
+#endif
     cudaHandles->cudaDisableGraphSDPA = context->cudaDisableGraphSDPA;
     cudaHandles->use1x1MatmulMode = context->use1x1MatmulMode;
     cudaHandles->shareModelWeights = context->shareModelWeights;
@@ -6106,6 +6223,14 @@ struct ComputeHandle {
       cudaHandles.get(), &(loadedModel->modelDesc), maxBatchSize,
       nnXLen, nnYLen, inputsUseNHWC, useFP16, useNHWC
     );
+#ifdef KATAGO_FASTCUDA
+    if(logger && profile == fc::Profile::Generic && !cudaHandles->hasFastStack) {
+      if(cudaHandles->hasGQA && cudaHandles->tokenGemms.hasPlans())
+        logger->write("FastCUDA generic: CUDA attention with fixed FP16 projection plans for GQA");
+      else
+        logger->write("FastCUDA generic: using native CUDA for this layout or board size");
+    }
+#endif
     scratch = std::make_unique<ScratchBuffers>(maxBatchSize, nnXLen, nnYLen, useFP16);
     buffers = std::make_unique<Buffers>(cudaHandles.get(), *model, *scratch);
 
@@ -6224,6 +6349,10 @@ struct ComputeHandle {
   }
 #endif
   ~ComputeHandle() {
+#ifdef KATAGO_FASTCUDA
+    if(b11)
+      return;
+#endif
     // See ForwardGraphCache. The GPU resources are released below under the lock, rather than by
     // the member destructors after this body returns.
 #ifdef KATAGO_GPU_HIP
@@ -6353,6 +6482,10 @@ ComputeHandle* NeuralNet::createComputeHandle(
   ComputeHandle* gpuHandle = new ComputeHandle(
     context,loadedModel,logger,gpuIdxForThisThread,prop.major,prop.minor,maxBatchSize,requireExactNNLen,inputsUseNHWC,useFP16,useNHWC
   );
+#ifdef KATAGO_FASTCUDA
+  if(gpuHandle->b11)
+    return gpuHandle;
+#endif
   // Graphs are captured lazily, one batch size at a time, so this is logged here at startup and
   // not at the first capture. Only capture failures are logged later.
   if(logger != NULL && gpuHandle->graphCache.enabled)
@@ -6476,6 +6609,10 @@ bool NeuralNet::isUsingFP16(const ComputeHandle* handle) {
 }
 
 bool NeuralNet::setIsWarmup(const ComputeHandle* handle, bool isWarmup) {
+#ifdef KATAGO_FASTCUDA
+  if(handle->b11)
+    return fc::b11::setWarmup(*handle->b11,isWarmup);
+#endif
   CudaHandles* cudaHandles = handle->cudaHandles.get();
   bool prev = cudaHandles->isWarmup;
   cudaHandles->isWarmup = isWarmup;
@@ -6484,6 +6621,10 @@ bool NeuralNet::setIsWarmup(const ComputeHandle* handle, bool isWarmup) {
 
 #ifdef KATAGO_GPU_CUDA
 NeuralNet::WarmupConfig NeuralNet::getWarmupConfig(const ComputeHandle* handle) {
+#ifdef KATAGO_FASTCUDA
+  if(handle->b11)
+    return fc::b11::warmupConfig(*handle->b11);
+#endif
   // cuDNN builds an SDPA execution plan for each batch size the first time that batch size is used,
   // so a handle with an attention block that may use cudnn graph SDPA warms up every batch size.
   // The mma and scalar attention kernels need no per-batch-size setup.
@@ -6880,6 +7021,12 @@ void NeuralNet::getOutput(
   //oversized batch must fail loudly in release builds too rather than overflow GPU buffers.
   testAssert(numBatchEltsFilled <= inputBuffers->maxBatchSize);
   testAssert(numBatchEltsFilled > 0);
+#ifdef KATAGO_FASTCUDA
+  if(gpuHandle->b11) {
+    fc::b11::evaluate(*gpuHandle->b11,numBatchEltsFilled,inputBufs,outputs);
+    return;
+  }
+#endif
   const int batchSize = numBatchEltsFilled;
   const int nnXLen = gpuHandle->nnXLen;
   const int nnYLen = gpuHandle->nnYLen;

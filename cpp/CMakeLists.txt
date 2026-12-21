@@ -582,7 +582,7 @@ endif()
 set(BUILD_DISTRIBUTED 0 CACHE BOOL "Build with http support for contributing to distributed training")
 set(USE_BACKEND CACHE STRING "Neural net backend")
 string(TOUPPER "${USE_BACKEND}" USE_BACKEND)
-set_property(CACHE USE_BACKEND PROPERTY STRINGS "" CUDA TENSORRT OPENCL EIGEN METAL ONNX ROCM)
+set_property(CACHE USE_BACKEND PROPERTY STRINGS "" CUDA FASTCUDA TENSORRT OPENCL EIGEN METAL ONNX ROCM)
 
 set(USE_TCMALLOC 0 CACHE BOOL "Use TCMalloc")
 set(NO_GIT_REVISION 0 CACHE BOOL "Disable embedding the git revision into the compiled exe")
@@ -714,10 +714,38 @@ endfunction()
 #--------------------------- NEURAL NET BACKEND ------------------------------------------------------------------------
 
 message(STATUS "Building 'katago' executable for GTP engine and other tools.")
-if(USE_BACKEND STREQUAL "CUDA")
-  message(STATUS "-DUSE_BACKEND=CUDA, using CUDA backend.")
-
+option(FASTCUDA_B11_ONLY "Build the standalone b11 FastCUDA engine without the CUDA fallback" OFF)
+set(KATAGO_FASTCUDA OFF)
+if(USE_BACKEND STREQUAL "FASTCUDA" AND NOT FASTCUDA_B11_ONLY)
+  set(KATAGO_FASTCUDA ON)
+endif()
+if(USE_BACKEND STREQUAL "FASTCUDA")
+  # enable_language sets a compiler default in the cache. Preserve explicit
+  # choices (including OFF with manual -gencode flags) and cache our default
+  # too, or a second configure can silently switch to e.g. sm_75.
+  set(_fc_auto_arch OFF)
+  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT DEFINED ENV{CUDAARCHS})
+    set(_fc_auto_arch ON)
+  endif()
   enable_language(CUDA)
+  if(_fc_auto_arch)
+    set(_fc_archs 86 89)
+    if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.8)
+      list(APPEND _fc_archs 120a)
+    endif()
+    set(CMAKE_CUDA_ARCHITECTURES "${_fc_archs}" CACHE STRING "CUDA architectures to build" FORCE)
+  endif()
+  set(FASTCUDA_SOURCES neuralnet/fastcudabackend.cpp neuralnet/fastcuda_kernels.cu)
+  set_source_files_properties(neuralnet/fastcuda_kernels.cu PROPERTIES
+    COMPILE_OPTIONS "-std=c++17;--use_fast_math;--threads=0")
+endif()
+
+if(USE_BACKEND STREQUAL "CUDA" OR KATAGO_FASTCUDA)
+  message(STATUS "-DUSE_BACKEND=${USE_BACKEND}, using CUDA backend.")
+
+  if(NOT KATAGO_FASTCUDA)
+    enable_language(CUDA)
+  endif()
 
   # cudabackend.cpp, cudautils.cpp, and cudahelpers.cu are thin wrappers around
   # cudaandrocmbackend.inc, cudaandrocmutils.inc, and cudaandrocmhelpers.inc, which are shared
@@ -754,7 +782,10 @@ if(USE_BACKEND STREQUAL "CUDA")
     set_source_files_properties(neuralnet/cudabackend.cpp PROPERTIES COMPILE_OPTIONS "-Wno-null-dereference")
   endif()
 # https://en.wikipedia.org/wiki/CUDA#GPUs_supported
-  if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
+  if(KATAGO_FASTCUDA)
+    message(STATUS "Enabling FastCUDA transformer acceleration with native CUDA fallback.")
+    list(APPEND NEURALNET_BACKEND_SOURCES ${FASTCUDA_SOURCES} neuralnet/fastcuda_dispatch.cpp)
+  elseif(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
     set(CMAKE_CUDA_ARCHITECTURES 75 80 86 87 88 89 90 100 110 103 120 121)
     set(CMAKE_CUDA_FLAGS "-Wno-deprecated-gpu-targets")
   elseif(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.8)
@@ -784,25 +815,7 @@ if(USE_BACKEND STREQUAL "CUDA")
   endif()
 elseif(USE_BACKEND STREQUAL "FASTCUDA")
   message(STATUS "-DUSE_BACKEND=FASTCUDA, using standalone FastCUDA backend (SM 8.6 / SM 8.9 / SM 12.0, zero cuDNN/CUTLASS).")
-  set(_FC_USER_ARCH FALSE)
-  if(DEFINED CMAKE_CUDA_ARCHITECTURES)
-    set(_FC_USER_ARCH TRUE)
-  endif()
-  enable_language(CUDA)
-  if(NOT _FC_USER_ARCH)
-    if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.8)
-      set(CMAKE_CUDA_ARCHITECTURES 86 89 120a)
-    else()
-      set(CMAKE_CUDA_ARCHITECTURES 86 89)
-    endif()
-  endif()
-  set(CMAKE_CUDA_STANDARD 17)
-  set(NEURALNET_BACKEND_SOURCES
-    neuralnet/fastcudabackend.cpp
-    neuralnet/fastcuda_kernels.cu
-  )
-  set_source_files_properties(neuralnet/fastcuda_kernels.cu PROPERTIES
-    COMPILE_OPTIONS "-O3;--use_fast_math;--threads=0")
+  set(NEURALNET_BACKEND_SOURCES ${FASTCUDA_SOURCES})
 elseif(USE_BACKEND STREQUAL "TENSORRT")
   message(STATUS "-DUSE_BACKEND=TENSORRT, using TensorRT backend.")
   set(NEURALNET_BACKEND_SOURCES
@@ -1156,10 +1169,14 @@ add_executable(katago
   main.cpp
   )
 
-if(USE_BACKEND STREQUAL "CUDA")
+if(USE_BACKEND STREQUAL "CUDA" OR KATAGO_FASTCUDA)
   target_compile_definitions(katago PRIVATE USE_CUDA_BACKEND)
   target_compile_definitions(katago PRIVATE CUDA_TARGET_VERSION=${CMAKE_CUDA_COMPILER_VERSION})
   find_package(CUDAToolkit REQUIRED)
+  if(KATAGO_FASTCUDA)
+    target_compile_definitions(katago PRIVATE KATAGO_FASTCUDA)
+    target_link_libraries(katago CUDA::cublasLt)
+  endif()
   find_path(CUDNN_INCLUDE_DIR cudnn.h HINTS ${CUDNN_ROOT_DIR} ${CUDAToolkit_INCLUDE_DIRS} PATH_SUFFIXES include)
   if((NOT CUDNN_INCLUDE_DIR))
     message(FATAL_ERROR "${ColorBoldRed} cudnn.h was NOT found, specify CUDNN_INCLUDE_DIR to indicate where it is. ${ColorReset}")
@@ -2089,7 +2106,7 @@ if (WIN32) # handles both x86 and x64
   target_link_libraries(katago ws2_32)
   if (MINGW)
     message(STATUS "Setting up build for mingw.")
-    if(USE_BACKEND STREQUAL "CUDA" OR USE_BACKEND STREQUAL "TENSORRT")
+    if(USE_BACKEND STREQUAL "CUDA" OR KATAGO_FASTCUDA OR USE_BACKEND STREQUAL "TENSORRT")
       message(SEND_ERROR "CUDA and TENSORRT MinGW backends are not supported by NVIDIA, see https://forums.developer.nvidia.com/t/cuda-with-mingw-how-to-get-cuda-running-under-mingw")
     endif()
 
@@ -2244,4 +2261,3 @@ if(WIN32 AND USE_BACKEND STREQUAL "ROCM")
     endif()
   endif()
 endif()
-

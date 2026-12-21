@@ -87,9 +87,9 @@ NNEvaluator* Setup::initializeNNEvaluator(
 }
 
 static string getCurrentBackendPrefix() {
-  #if defined(USE_CUDA_BACKEND)
+  #if defined(USE_CUDA_BACKEND) && !defined(KATAGO_FASTCUDA)
   return "cuda";
-  #elif defined(USE_FASTCUDA_BACKEND)
+  #elif defined(USE_FASTCUDA_BACKEND) || defined(KATAGO_FASTCUDA)
   return "fastcuda";
   #elif defined(USE_TENSORRT_BACKEND)
   return "trt";
@@ -222,6 +222,10 @@ Setup::LoadedNNEvaluators Setup::initializeNNEvaluators(
   //Automatically flag keys that are for other backends as used so that we don't warn about unused keys
   //for those options
   for(const string& prefix: getBackendPrefixes()) {
+    #ifdef KATAGO_FASTCUDA
+    if(prefix == "cuda")
+      continue;
+    #endif
     if(prefix != backendPrefix)
       cfg.markAllKeysUsedWithPrefix(prefix);
   }
@@ -233,7 +237,19 @@ Setup::LoadedNNEvaluators Setup::initializeNNEvaluators(
       return KeyCandidate(prefix, suffix, true);
     };
     auto firstSetKey = [&](const vector<KeyCandidate>& candidates) {
+      #ifdef KATAGO_FASTCUDA
+      // Existing CUDA configs must keep their per-model and per-thread
+      // device selection. Prefer an explicit FastCUDA key at the same scope.
+      vector<KeyCandidate> keys;
+      for(const auto& key: candidates) {
+        keys.push_back(key);
+        if(key.prefix.compare(0,backendPrefix.size(),backendPrefix) == 0)
+          keys.emplace_back("cuda"+key.prefix.substr(backendPrefix.size()),key.suffix,key.perModel);
+      }
+      return findFirstSetKey(sharedIdxs,keys);
+      #else
       return findFirstSetKey(sharedIdxs, candidates);
+      #endif
     };
     string idxsStr;
     for(size_t k = 0; k<sharedIdxs.size(); k++)

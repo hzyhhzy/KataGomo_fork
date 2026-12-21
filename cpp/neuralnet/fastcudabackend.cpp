@@ -1,4 +1,5 @@
-#ifdef USE_FASTCUDA_BACKEND
+#if defined(USE_FASTCUDA_BACKEND) || defined(KATAGO_FASTCUDA)
+#include "fastcuda_dispatch.h"
 
 #include "../neuralnet/nninterface.h"
 #include "../neuralnet/fastcuda_engine.h"
@@ -39,16 +40,129 @@ void computeMergedBN(const BatchNormLayerDesc& bn, vector<float>& mergedScale, v
   }
 }
 
-void transposeMatMulToOutIn(const MatMulLayerDesc& mm, vector<float>& dst, size_t dstRowOffset) {
+void transposeMatMulToOutIn(const MatMulLayerDesc& mm, vector<float>& dst, size_t dstRowOffset, int stride = 0) {
   const int inC = mm.inChannels;
   const int outC = mm.outChannels;
+  if(!stride) stride = inC;
+  testAssert(stride >= inC);
   for(int oc = 0; oc < outC; oc++) {
     for(int ic = 0; ic < inC; ic++) {
-      dst[(dstRowOffset + (size_t)oc) * (size_t)inC + (size_t)ic] =
+      dst[(dstRowOffset + (size_t)oc) * (size_t)stride + (size_t)ic] =
         mm.weights[(size_t)ic * (size_t)outC + (size_t)oc];
     }
   }
 }
+
+} // namespace
+
+bool fc::matchesPair(const TransformerAttentionDesc& a, const TransformerFFNDesc& f, int C, int F) {
+  const auto square = [C](const MatMulLayerDesc& m) { return m.inChannels == C && m.outChannels == C; };
+  return a.numHeads*32 == C && a.numKVHeads == a.numHeads && a.qHeadDim == 32 && a.vHeadDim == 32 &&
+    a.preLN.numChannels == C && f.preLN.numChannels == C &&
+    square(a.qProj) && square(a.kProj) && square(a.vProj) && square(a.outProj) &&
+    f.numChannels == C && f.ffnChannels == F && f.useSwiGLU &&
+    f.linear1.inChannels == C && f.linear1.outChannels == F &&
+    f.linearGate.inChannels == C && f.linearGate.outChannels == F &&
+    f.linear2.inChannels == F && f.linear2.outChannels == C;
+}
+
+bool fc::matchesNested(const NestedBottleneckResidualBlockDesc& nb, int outer, int C, int F, int depth) {
+  const auto pointwise = [](const ConvLayerDesc& conv, int inputs, int outputs) {
+    return conv.convXSize == 1 && conv.convYSize == 1 && conv.dilationX == 1 && conv.dilationY == 1 &&
+      conv.inChannels == inputs && conv.outChannels == outputs;
+  };
+  if(!pointwise(nb.preConv,outer,C) || !pointwise(nb.postConv,C,outer) ||
+     nb.preBN.numChannels != outer || nb.postBN.numChannels != C ||
+     depth < 1 || nb.blocks.size() != (size_t)depth*2)
+    return false;
+  for(size_t i = 0; i < nb.blocks.size(); i += 2) {
+    const auto& a = nb.blocks[i];
+    const auto& f = nb.blocks[i+1];
+    if(a.first != TRANSFORMER_ATTENTION_BLOCK_KIND || f.first != TRANSFORMER_FFN_BLOCK_KIND ||
+       !static_cast<const TransformerAttentionDesc*>(a.second.get())->useRope ||
+       !matchesPair(*static_cast<const TransformerAttentionDesc*>(a.second.get()),
+                    *static_cast<const TransformerFFNDesc*>(f.second.get()),C,F))
+      return false;
+  }
+  return true;
+}
+
+fc::HostInnerLayerDesc fc::packPair(
+  const TransformerAttentionDesc* attn, const TransformerFFNDesc* ffn, int paddedFfn
+) {
+  constexpr int S = 361;
+  const int C = ffn->numChannels;
+  const int F = paddedFfn ? paddedFfn : ffn->ffnChannels;
+  testAssert(F >= ffn->ffnChannels);
+  const int heads = attn->numHeads;
+  fc::HostInnerLayerDesc L;
+  L.norm1Gamma = attn->preLN.weight;
+  L.norm1Eps   = attn->preLN.epsilon;
+  L.norm2Gamma = ffn->preLN.weight;
+  L.norm2Eps   = ffn->preLN.epsilon;
+
+  L.wQkv.resize((size_t)(3 * C) * C);
+  transposeMatMulToOutIn(attn->qProj, L.wQkv, 0);
+  transposeMatMulToOutIn(attn->kProj, L.wQkv, C);
+  transposeMatMulToOutIn(attn->vProj, L.wQkv, 2 * C);
+
+  L.wOut.resize((size_t)C * C);
+  transposeMatMulToOutIn(attn->outProj, L.wOut, 0);
+
+  // The exporter may prune the same hidden channels from Up, Gate and
+  // Down. Leave their padding zero on all three sides, including between
+  // the Up and Gate rows. No runtime padding or activation copy is needed.
+  L.wUg.resize((size_t)(2 * F) * C);
+  transposeMatMulToOutIn(ffn->linear1, L.wUg, 0);
+  transposeMatMulToOutIn(ffn->linearGate, L.wUg, F);
+
+  L.wDown.resize((size_t)C * F);
+  transposeMatMulToOutIn(ffn->linear2, L.wDown, 0, F);
+
+  // Precompute 19x19 2D RoPE cos/sin table laid out as [H, S=361, 16, 2]
+  vector<float> cosTab, sinTab;
+  if(attn->useRope)
+    attn->computeRopeCosSin(19, 19, S, cosTab, sinTab);
+  else {
+    // The same kernel handles plain attention with the identity rotation.
+    cosTab.assign(S * 16,1.0f);
+    sinTab.assign(S * 16,0.0f);
+  }
+  L.ropeCosSin19.resize((size_t)heads * S * 16 * 2);
+  for(int h = 0; h < heads; h++) {
+    for(int row = 0; row < S; row++) {
+      for(int p = 0; p < 16; p++) {
+        const size_t srcIdx = attn->useRope && attn->learnableRope
+          ? (((size_t)h * 16 + (size_t)p) * (size_t)S + (size_t)row)
+          : ((size_t)p * (size_t)S + (size_t)row);
+        const size_t dstIdx = (((size_t)h * (size_t)S + (size_t)row) * 16 + (size_t)p) * 2;
+        L.ropeCosSin19[dstIdx]     = cosTab[srcIdx];
+        L.ropeCosSin19[dstIdx + 1] = sinTab[srcIdx];
+      }
+    }
+  }
+  return L;
+}
+
+fc::HostOuterBlockDesc fc::packNested(const NestedBottleneckResidualBlockDesc& nb) {
+  fc::HostOuterBlockDesc dstB;
+  computeMergedBN(nb.preBN, dstB.preScale, dstB.preBias);
+  dstB.preAct = nb.preActivation.activation;
+  dstB.wPre = nb.preConv.weights;
+
+  computeMergedBN(nb.postBN, dstB.postScale, dstB.postBias);
+  dstB.postAct = nb.postActivation.activation;
+  dstB.wPost = nb.postConv.weights;
+  dstB.inner.reserve(nb.blocks.size()/2);
+  for(size_t i = 0; i < nb.blocks.size(); i += 2) {
+    const auto* attn = static_cast<const TransformerAttentionDesc*>(nb.blocks[i].second.get());
+    const auto* ffn = static_cast<const TransformerFFNDesc*>(nb.blocks[i+1].second.get());
+    dstB.inner.emplace_back(packPair(attn,ffn));
+  }
+  return dstB;
+}
+
+namespace {
 
 void buildHostModelData(const ModelDesc& desc, const void* identity, fc::HostModelData& out) {
   const TrunkDesc& trunk = desc.trunk;
@@ -100,85 +214,14 @@ void buildHostModelData(const ModelDesc& desc, const void* identity, fc::HostMod
     }
   }
 
-  constexpr int S = 361; // 19x19
-  out.blocks.resize(trunk.blocks.size());
-  for(size_t b = 0; b < trunk.blocks.size(); b++) {
-    if(trunk.blocks[b].first != NESTED_BOTTLENECK_BLOCK_KIND)
-      throw StringError("FastCUDA Go backend requires all outer trunk blocks to be nested_bottleneck_block (nbt3)");
-    const auto* nb = static_cast<const NestedBottleneckResidualBlockDesc*>(trunk.blocks[b].second.get());
-    if(nb->preConv.convXSize != 1 || nb->preConv.convYSize != 1 ||
-       nb->preConv.inChannels != 768 || nb->preConv.outChannels != 384)
-      throw StringError("FastCUDA Go backend requires 1x1 preConv (768 -> 384)");
-    if(nb->postConv.convXSize != 1 || nb->postConv.convYSize != 1 ||
-       nb->postConv.inChannels != 384 || nb->postConv.outChannels != 768)
-      throw StringError("FastCUDA Go backend requires 1x1 postConv (384 -> 768)");
-    if(nb->blocks.empty() || (nb->blocks.size() % 2) != 0)
-      throw StringError("FastCUDA Go backend requires paired Attention + FFN blocks inside nested_bottleneck_block");
-
-    fc::HostOuterBlockDesc& dstB = out.blocks[b];
-    computeMergedBN(nb->preBN, dstB.preScale, dstB.preBias);
-    dstB.preAct = nb->preActivation.activation;
-    dstB.wPre = nb->preConv.weights; // Already [outC=384, inC=768] for 1x1 conv
-
-    computeMergedBN(nb->postBN, dstB.postScale, dstB.postBias);
-    dstB.postAct = nb->postActivation.activation;
-    dstB.wPost = nb->postConv.weights; // Already [outC=768, inC=384] for 1x1 conv
-
-    const size_t nInner = nb->blocks.size() / 2;
-    dstB.inner.resize(nInner);
-    for(size_t i = 0; i < nInner; i++) {
-      const auto& aPair = nb->blocks[2 * i];
-      const auto& fPair = nb->blocks[2 * i + 1];
-      if(aPair.first != TRANSFORMER_ATTENTION_BLOCK_KIND || fPair.first != TRANSFORMER_FFN_BLOCK_KIND)
-        throw StringError("FastCUDA Go backend requires alternating TransformerAttention / TransformerFFN inside nbt3");
-
-      const auto* attn = static_cast<const TransformerAttentionDesc*>(aPair.second.get());
-      const auto* ffn  = static_cast<const TransformerFFNDesc*>(fPair.second.get());
-
-      if(attn->numHeads != 12 || attn->numKVHeads != 12 ||
-         attn->qHeadDim != 32 || attn->vHeadDim != 32 || !attn->useRope)
-        throw StringError("FastCUDA Go backend requires H=12, KVH=12, D=32, RoPE attention");
-      if(ffn->numChannels != 384 || ffn->ffnChannels != 1152 || !ffn->useSwiGLU)
-        throw StringError("FastCUDA Go backend requires M=384, FFN=1152 SwiGLU FFN");
-
-      fc::HostInnerLayerDesc& L = dstB.inner[i];
-      L.norm1Gamma = attn->preLN.weight;
-      L.norm1Eps   = attn->preLN.epsilon;
-      L.norm2Gamma = ffn->preLN.weight;
-      L.norm2Eps   = ffn->preLN.epsilon;
-
-      L.wQkv.resize((size_t)(3 * 384) * 384);
-      transposeMatMulToOutIn(attn->qProj, L.wQkv, 0);
-      transposeMatMulToOutIn(attn->kProj, L.wQkv, 384);
-      transposeMatMulToOutIn(attn->vProj, L.wQkv, 768);
-
-      L.wOut.resize((size_t)384 * 384);
-      transposeMatMulToOutIn(attn->outProj, L.wOut, 0);
-
-      L.wUg.resize((size_t)(2 * 1152) * 384);
-      transposeMatMulToOutIn(ffn->linear1, L.wUg, 0);
-      transposeMatMulToOutIn(ffn->linearGate, L.wUg, 1152);
-
-      L.wDown.resize((size_t)384 * 1152);
-      transposeMatMulToOutIn(ffn->linear2, L.wDown, 0);
-
-      // Precompute 19x19 2D RoPE cos/sin table laid out as [H=12, S=361, 16, 2]
-      vector<float> cosTab, sinTab;
-      attn->computeRopeCosSin(19, 19, S, cosTab, sinTab);
-      L.ropeCosSin19.resize((size_t)12 * S * 16 * 2);
-      for(int h = 0; h < 12; h++) {
-        for(int row = 0; row < S; row++) {
-          for(int p = 0; p < 16; p++) {
-            const size_t srcIdx = attn->learnableRope
-              ? (((size_t)h * 16 + (size_t)p) * (size_t)S + (size_t)row)
-              : ((size_t)p * (size_t)S + (size_t)row);
-            const size_t dstIdx = (((size_t)h * (size_t)S + (size_t)row) * 16 + (size_t)p) * 2;
-            L.ropeCosSin19[dstIdx]     = cosTab[srcIdx];
-            L.ropeCosSin19[dstIdx + 1] = sinTab[srcIdx];
-          }
-        }
-      }
-    }
+  out.blocks.reserve(trunk.blocks.size());
+  for(const auto& block : trunk.blocks) {
+    if(block.first != NESTED_BOTTLENECK_BLOCK_KIND)
+      throw StringError("FastCUDA requires nested bottleneck blocks");
+    const auto& nb = *static_cast<const NestedBottleneckResidualBlockDesc*>(block.second.get());
+    if(!fc::matchesNested(nb,768,384,1152,3))
+      throw StringError("FastCUDA b11 requires three paired 384x1152 transformer layers per block");
+    out.blocks.emplace_back(fc::packNested(nb));
   }
 
   // Trunk tip BN + activation
@@ -455,6 +498,9 @@ static inline void copyPlaneOutputFast(
 
 //------------------------------------------------------------------------------
 
+#ifdef KATAGO_FASTCUDA
+namespace fc::b11 {
+#else
 struct LoadedModel {
   ModelDesc modelDesc;
   string modelFile;
@@ -471,7 +517,12 @@ struct LoadedModel {
   LoadedModel& operator=(const LoadedModel&) = delete;
 };
 
+#endif
+
 struct ComputeContext {
+#ifdef KATAGO_FASTCUDA
+  fc::HostModelData hostData;
+#endif
   int nnXLen;
   int nnYLen;
   fc::FastCudaMode mode;
@@ -517,7 +568,6 @@ struct ComputeContext {
 
 struct ComputeHandle {
   const ComputeContext* context;
-  const LoadedModel* loadedModel;
   int maxBatchSize;
   int nnXLen;
   int nnYLen;
@@ -530,7 +580,7 @@ struct ComputeHandle {
 
   ComputeHandle(
     const ComputeContext* ctx,
-    const LoadedModel* model,
+    const fc::HostModelData& host,
     Logger* logger,
     int maxBatchSz,
     bool exactLen,
@@ -538,7 +588,6 @@ struct ComputeHandle {
     int gpuIdxForThisThread
   ) :
     context(ctx),
-    loadedModel(model),
     maxBatchSize(maxBatchSz),
     nnXLen(ctx->nnXLen),
     nnYLen(ctx->nnYLen),
@@ -568,7 +617,7 @@ struct ComputeHandle {
       inputsUseNHWC,
       hasMask,
       ctx->mode,
-      model->hostData,
+      host,
       concurrentStreams
     );
 
@@ -686,6 +735,17 @@ struct InputBuffers {
 // NeuralNet Interface Implementation
 //------------------------------------------------------------------------------
 
+static NeuralNet::WarmupConfig makeWarmupConfig(int maxBatchSize) {
+  const int graphMax = std::min(maxBatchSize, 64);
+  NeuralNet::WarmupConfig config;
+  config.normal.warmupModeMaxBatchSize = 1;
+  config.normal.ordinaryMaxBatchSize = 0;
+  config.forTiming.warmupModeMaxBatchSize = std::max(1, graphMax);
+  config.forTiming.ordinaryMaxBatchSize = graphMax;
+  return config;
+}
+
+#ifndef KATAGO_FASTCUDA
 void NeuralNet::globalInitialize() {}
 void NeuralNet::globalCleanup() {}
 
@@ -754,7 +814,7 @@ ComputeHandle* NeuralNet::createComputeHandle(
   int serverThreadIdx
 ) {
   (void)serverThreadIdx;
-  return new ComputeHandle(context, loadedModel, logger, maxBatchSize, requireExactNNLen, inputsUseNHWC, gpuIdxForThisThread);
+  return new ComputeHandle(context, loadedModel->hostData, logger, maxBatchSize, requireExactNNLen, inputsUseNHWC, gpuIdxForThisThread);
 }
 void NeuralNet::freeComputeHandle(ComputeHandle* computeHandle) { delete computeHandle; }
 
@@ -770,13 +830,7 @@ bool NeuralNet::setIsWarmup(const ComputeHandle* computeHandle, bool isWarmup) {
 }
 
 NeuralNet::WarmupConfig NeuralNet::getWarmupConfig(const ComputeHandle* computeHandle) {
-  const int graphMax = std::min(computeHandle->maxBatchSize, 64);
-  WarmupConfig config;
-  config.normal.warmupModeMaxBatchSize = 1;
-  config.normal.ordinaryMaxBatchSize = 0;
-  config.forTiming.warmupModeMaxBatchSize = std::max(1, graphMax);
-  config.forTiming.ordinaryMaxBatchSize = graphMax;
-  return config;
+  return makeWarmupConfig(computeHandle->maxBatchSize);
 }
 
 InputBuffers* NeuralNet::createInputBuffers(const LoadedModel* loadedModel, int maxBatchSize, int nnXLen, int nnYLen) {
@@ -786,6 +840,9 @@ InputBuffers* NeuralNet::createInputBuffers(const LoadedModel* loadedModel, int 
 void NeuralNet::freeInputBuffers(InputBuffers* inputBuffers) { delete inputBuffers; }
 
 void NeuralNet::getOutput(
+#else
+static void getOutput(
+#endif
   ComputeHandle* gpuHandle,
   InputBuffers* inputBuffers,
   int numBatchEltsFilled,
@@ -909,6 +966,43 @@ void NeuralNet::getOutput(
 }
 
 //------------------------------------------------------------------------------
+#ifdef KATAGO_FASTCUDA
+struct Worker {
+  ComputeHandle handle;
+  InputBuffers inputs;
+  Worker(const ComputeContext& ctx, Logger* logger, int maxBatch, bool exact, bool nhwc, int gpu) :
+    handle(&ctx, ctx.hostData, logger, maxBatch, exact, nhwc, gpu), inputs(maxBatch) {}
+};
+
+std::shared_ptr<ComputeContext> prepare(
+  const ModelDesc& desc, const std::vector<int>& gpus, int x, int y, Logger* logger, ConfigParser& cfg
+) {
+  auto ctx = std::make_shared<ComputeContext>(gpus, x, y, logger, cfg);
+  buildHostModelData(desc, &desc, ctx->hostData);
+  return ctx;
+}
+
+std::shared_ptr<Worker> createWorker(
+  const ComputeContext& ctx, Logger* logger, int maxBatch, bool exact, bool nhwc, int gpu
+) {
+  return std::make_shared<Worker>(ctx, logger, maxBatch, exact, nhwc, gpu);
+}
+
+void evaluate(Worker& worker, int batch, NNResultBuf** inputs, std::vector<NNOutput*>& outputs) {
+  getOutput(&worker.handle, &worker.inputs, batch, inputs, outputs);
+}
+
+bool setWarmup(Worker& worker, bool warmup) {
+  bool prev = worker.handle.isWarmup;
+  worker.handle.isWarmup = warmup;
+  return prev;
+}
+
+NeuralNet::WarmupConfig warmupConfig(const Worker& worker) {
+  return makeWarmupConfig(worker.handle.maxBatchSize);
+}
+} // namespace fc::b11
+#else
 // Optional Unit Test Hooks (not used by FastCUDA)
 //------------------------------------------------------------------------------
 
@@ -935,4 +1029,5 @@ bool NeuralNet::testEvaluateGlobalPoolingResidualBlock(
   const vector<float>& maskBuffer, vector<float>& outputBuffer
 ) { (void)desc; (void)batchSize; (void)nnXLen; (void)nnYLen; (void)useFP16; (void)useNHWC; (void)inputBuffer; (void)maskBuffer; (void)outputBuffer; return false; }
 
-#endif // USE_FASTCUDA_BACKEND
+#endif
+#endif // USE_FASTCUDA_BACKEND || KATAGO_FASTCUDA

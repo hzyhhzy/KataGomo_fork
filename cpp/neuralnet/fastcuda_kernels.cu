@@ -1,7 +1,9 @@
 #include "fastcuda_engine.h"
+#include "fastcuda_matmul.h"
 #include "activations.h"
 
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -263,7 +265,46 @@ __host__ __device__ constexpr int laneOrder32(int c) {
   return (c & ~30) | ((c & 6) << 2) | ((c & 24) >> 2);
 }
 
-enum class WeightLayout { Projection, Qkv, DualFfn, Fp8Out, Fp8Down, Fp8Ug };
+enum class WeightLayout { Projection, Qkv, DualFfn, Fp8Out, Fp8Down, Fp8Ug, FittedFp8Down };
+
+// Only used when packing TF2 Down. Try a mantissa interval, starting
+// from the safe power-of-two scale. Each warp evaluates two candidates.
+// The inverse gain can only decrease, preserving the FP16 accumulation
+// bound. No calibration data or runtime scan of activations is needed.
+__device__ __forceinline__ float fitDownScale(const float* w, int K, float step, float* scratch) {
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  float bestError = FLT_MAX;
+  float bestStep = step;
+  for(int trial = warp; trial < 16; trial += 8) {
+    const float scale = step * (1.0f + trial / 16.0f);
+    float err = 0.0f;
+    for(int j = lane; j < K; j += 32) {
+      const uint8_t q = float_to_fp8_e4m3(w[j] / scale);
+      const float restored = __half2float(__nv_cvt_fp8_to_halfraw(q,__NV_E4M3));
+      const float diff = w[j] - scale * restored;
+      err = fmaf(diff,diff,err);
+    }
+    for(int i = 16; i > 0; i >>= 1)
+      err += __shfl_xor_sync(0xffffffff,err,i);
+    if(err < bestError) {
+      bestError = err;
+      bestStep = scale;
+    }
+  }
+  __syncthreads();
+  if(lane == 0) {
+    scratch[warp] = bestError;
+    scratch[warp + 8] = bestStep;
+  }
+  __syncthreads();
+  int winner = 0;
+  #pragma unroll
+  for(int i = 1; i < 8; i++)
+    if(scratch[i] < scratch[winner])
+      winner = i;
+  return scratch[winner + 8];
+}
 
 __global__ void packWeight8BitKernel(
   const float* __restrict__ W,
@@ -275,7 +316,7 @@ __global__ void packWeight8BitKernel(
   const int tid = threadIdx.x;
   if (row >= N) return;
 
-  __shared__ float smem_max[8];
+  __shared__ float smem_max[16];
   // Reorder the FP32 source rows once, keeping each per-channel scale
   // next to its matching INT8 row. No extra device buffers are needed.
   int srcRow = laneOrder32(row);
@@ -298,7 +339,8 @@ __global__ void packWeight8BitKernel(
 
   float rowMax = smem_max[0];
   for (int w = 1; w < (blockDim.x >> 5); w++) rowMax = fmaxf(rowMax, smem_max[w]);
-  if (layout == WeightLayout::Fp8Out || layout == WeightLayout::Fp8Down || layout == WeightLayout::Fp8Ug) {
+  if (layout == WeightLayout::Fp8Out || layout == WeightLayout::Fp8Down ||
+      layout == WeightLayout::Fp8Ug || layout == WeightLayout::FittedFp8Down) {
     // Bound the sum of absolute products for half accumulation. With a
     // nominal L1 norm <= 128, even |A| = 448 leaves headroom for rounding.
     float sum = 0.0f;
@@ -312,6 +354,8 @@ __global__ void packWeight8BitKernel(
     for (int w = 0; w < (blockDim.x >> 5); w++) sum += smem_max[w];
     float limit = 128.0f / fmaxf(sum, 1e-12f);
     float inv = fminf(1024.0f, __int_as_float(__float_as_int(limit) & 0x7f800000));
+    if (layout == WeightLayout::FittedFp8Down)
+      inv = 1.0f / fitDownScale(rowPtr,K,1.0f / inv,smem_max);
     // Undo the fixed activation gains used before E4M3 conversion.
     const float gainInv = layout == WeightLayout::Fp8Out ? 0.125f :
                           layout == WeightLayout::Fp8Ug ? 0.0625f : 1.0f;
@@ -596,7 +640,7 @@ scaleBiasActInt8WarpKernel(
   float* __restrict__ rowScale,
   int M, int Mp_alloc, int act
 ) {
-  constexpr int VECS = C_DIM / 128; // 6 (768) or 3 (384)
+  constexpr int VECS = (C_DIM + 127) / 128; // 6 (768) or 3 (384)
   const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   const int row = blockIdx.x * 8 + warp;
@@ -609,7 +653,8 @@ scaleBiasActInt8WarpKernel(
   }
   if (zeroRow) {
     #pragma unroll
-    for (int v = 0; v < VECS; v++) *reinterpret_cast<uint32_t*>(dst + (v * 32 + lane) * 4) = 0u;
+    for (int v = 0; v < VECS; v++)
+      if ((v * 32 + lane) * 4 < C_DIM) *reinterpret_cast<uint32_t*>(dst + (v * 32 + lane) * 4) = 0u;
     if (lane == 0) rowScale[row] = 0.0f;
     return;
   }
@@ -619,6 +664,7 @@ scaleBiasActInt8WarpKernel(
   float mx = 0.0f;
   #pragma unroll
   for (int v = 0; v < VECS; v++) {
+    if ((v * 32 + lane) * 4 >= C_DIM) continue;
     int c = (v * 32 + lane) * 4;
     uint2 hraw = *reinterpret_cast<const uint2*>(src + c);
     float4 sv = __ldg(reinterpret_cast<const float4*>(scale + c));
@@ -641,6 +687,7 @@ scaleBiasActInt8WarpKernel(
 
   #pragma unroll
   for (int v = 0; v < VECS; v++) {
+    if ((v * 32 + lane) * 4 >= C_DIM) continue;
     *reinterpret_cast<uint32_t*>(dst + (v * 32 + lane) * 4) =
       packNormalizedS8x4(vals[v][0]*inv_s, vals[v][1]*inv_s, vals[v][2]*inv_s, vals[v][3]*inv_s);
   }
@@ -698,16 +745,21 @@ scaleBiasActFp16WarpKernel(
 
 // Each warp reads one residual row and produces a per-token INT8 row.
 // The fused epilogue supplies the same row from shared memory.
-template<int C_DIM, bool FP8 = false>
+template<int C_DIM, bool FP8 = false, int LANES = 32>
 __device__ __forceinline__ void rmsnorm8BitRow(
   const half* src, const half* gamma, int8_t* Y, float* rowScale, int row, int M, float eps
 ) {
-  constexpr int VECS = C_DIM / 128;
-  const int lane = threadIdx.x & 31;
+  // Three 4-element vectors per lane at widths 96 and 192. A subgroup
+  // can finish in padding while its neighbors still reduce valid rows.
+  static_assert(C_DIM % (4*LANES) == 0);
+  constexpr int VECS = C_DIM / (4*LANES);
+  const unsigned group = (0xffffffffu >> (32-LANES)) << (threadIdx.x & (32-LANES));
+  const int lane = threadIdx.x % LANES;
   int8_t* dst = Y + (size_t)row * C_DIM;
   if (row >= M) {
     #pragma unroll
-    for (int v = 0; v < VECS; v++) *reinterpret_cast<uint32_t*>(dst + (v * 32 + lane) * 4) = 0u;
+    for (int v = 0; v < VECS; v++)
+      *reinterpret_cast<uint32_t*>(dst + (v * LANES + lane) * 4) = 0u;
     if (!FP8 && lane == 0) rowScale[row] = 0.0f;
     return;
   }
@@ -717,7 +769,7 @@ __device__ __forceinline__ void rmsnorm8BitRow(
   float mx = 0.0f;
   #pragma unroll
   for (int v = 0; v < VECS; v++) {
-    uint2 raw  = *reinterpret_cast<const uint2*>(src   + (v * 32 + lane) * 4);
+    uint2 raw  = *reinterpret_cast<const uint2*>(src   + (v * LANES + lane) * 4);
     float2 a  = __half22float2(*reinterpret_cast<const half2*>(&raw.x));
     float2 b  = __half22float2(*reinterpret_cast<const half2*>(&raw.y));
     if constexpr (FP8) {
@@ -725,7 +777,7 @@ __device__ __forceinline__ void rmsnorm8BitRow(
       vals[v][0] = a.x; vals[v][1] = a.y; vals[v][2] = b.x; vals[v][3] = b.y;
       continue;
     }
-    uint2 graw = __ldg(reinterpret_cast<const uint2*>(gamma + (v * 32 + lane) * 4));
+    uint2 graw = __ldg(reinterpret_cast<const uint2*>(gamma + (v * LANES + lane) * 4));
     float2 ga = __half22float2(*reinterpret_cast<const half2*>(&graw.x));
     float2 gb = __half22float2(*reinterpret_cast<const half2*>(&graw.y));
     ss = fmaf(a.x, a.x, fmaf(a.y, a.y, fmaf(b.x, b.x, fmaf(b.y, b.y, ss))));
@@ -733,11 +785,12 @@ __device__ __forceinline__ void rmsnorm8BitRow(
     vals[v][0] = y0; vals[v][1] = y1; vals[v][2] = y2; vals[v][3] = y3;
     mx = fmaxf(mx, fmaxf(fmaxf(fabsf(y0), fabsf(y1)), fmaxf(fabsf(y2), fabsf(y3))));
   }
-  ss += __shfl_xor_sync(0xffffffff, ss, 16);
-  ss += __shfl_xor_sync(0xffffffff, ss, 8);
-  ss += __shfl_xor_sync(0xffffffff, ss, 4);
-  ss += __shfl_xor_sync(0xffffffff, ss, 2);
-  ss += __shfl_xor_sync(0xffffffff, ss, 1);
+  #pragma unroll
+  for (int i = LANES / 2; i > 0; i >>= 1) {
+    ss += __shfl_xor_sync(group,ss,i,LANES);
+    if constexpr (LANES != 32 && !FP8)
+      mx = fmaxf(mx,__shfl_xor_sync(group,mx,i,LANES));
+  }
   if constexpr (FP8) {
     // Gamma has already been folded into both FFN matrices.
     const float scale = 16.0f * rsqrtf(ss * (1.0f / (float)C_DIM) + eps);
@@ -745,11 +798,12 @@ __device__ __forceinline__ void rmsnorm8BitRow(
     for (int v = 0; v < VECS; v++) {
       uint32_t lo = float2_to_fp8x2(vals[v][0] * scale, vals[v][1] * scale);
       uint32_t hi = float2_to_fp8x2(vals[v][2] * scale, vals[v][3] * scale);
-      *reinterpret_cast<uint32_t*>(dst + (v * 32 + lane) * 4) = __byte_perm(lo, hi, 0x5410);
+      *reinterpret_cast<uint32_t*>(dst + (v * LANES + lane) * 4) = __byte_perm(lo, hi, 0x5410);
     }
     return;
   }
-  mx = __uint_as_float(__reduce_max_sync(0xffffffffu, __float_as_uint(mx)));
+  if constexpr (LANES == 32)
+    mx = __uint_as_float(__reduce_max_sync(group, __float_as_uint(mx)));
 
   float rstd = rsqrtf(ss * (1.0f / (float)C_DIM) + eps);
   float mxC = fmaxf(mx * rstd, 1e-12f);
@@ -759,12 +813,12 @@ __device__ __forceinline__ void rmsnorm8BitRow(
 
   #pragma unroll
   for (int v = 0; v < VECS; v++) {
-    *reinterpret_cast<uint32_t*>(dst + (v * 32 + lane) * 4) =
+    *reinterpret_cast<uint32_t*>(dst + (v * LANES + lane) * 4) =
       packNormalizedS8x4(vals[v][0]*inv_s, vals[v][1]*inv_s, vals[v][2]*inv_s, vals[v][3]*inv_s);
   }
 }
 
-template<int C_DIM, bool FP8 = false>
+template<int C_DIM, bool FP8 = false, int LANES = 32>
 __global__ void __launch_bounds__(256, 4)
 rmsnorm8BitWarpKernel(
   const half* __restrict__ X,
@@ -773,9 +827,9 @@ rmsnorm8BitWarpKernel(
   float* __restrict__ rowScale,
   int M, int Mp_alloc, float eps
 ) {
-  const int row = blockIdx.x * 8 + (threadIdx.x >> 5);
+  const int row = (blockIdx.x * blockDim.x + threadIdx.x) / LANES;
   if (row >= Mp_alloc) return;
-  rmsnorm8BitRow<C_DIM, FP8>(X + (size_t)row * C_DIM, gamma, Y, rowScale, row, M, eps);
+  rmsnorm8BitRow<C_DIM, FP8, LANES>(X + (size_t)row * C_DIM, gamma, Y, rowScale, row, M, eps);
 }
 
 // ============================================================================
@@ -846,10 +900,11 @@ fp16ToInt8RowQuantKernel(
     *reinterpret_cast<uint32_t*>(dstRow + 1024 + lane * 4) =
       packNormalizedS8x4(t0.x * inv_s, t0.y * inv_s, t1.x * inv_s, t1.y * inv_s);
   } else {
-    constexpr int VECS = K_DIM / 128; // 3 for 384
+    constexpr int VECS = (K_DIM + 127) / 128; // 3 for 384
     if (row >= M) {
       #pragma unroll
-      for (int v = 0; v < VECS; v++) *reinterpret_cast<uint32_t*>(dstRow + (v * 32 + lane) * 4) = 0u;
+      for (int v = 0; v < VECS; v++)
+      if ((v * 32 + lane) * 4 < K_DIM) *reinterpret_cast<uint32_t*>(dstRow + (v * 32 + lane) * 4) = 0u;
       if (lane == 0) rowScale[row] = 0.0f;
       return;
     }
@@ -858,6 +913,7 @@ fp16ToInt8RowQuantKernel(
     __half2 hmx = __float2half2_rn(0.0f);
     #pragma unroll
     for (int v = 0; v < VECS; v++) {
+      if ((v * 32 + lane) * 4 >= K_DIM) continue;
       raw[v] = *reinterpret_cast<const uint2*>(srcRow + (v * 32 + lane) * 4);
       __half2 a = __habs2(*reinterpret_cast<const __half2*>(&raw[v].x));
       __half2 b = __habs2(*reinterpret_cast<const __half2*>(&raw[v].y));
@@ -874,6 +930,7 @@ fp16ToInt8RowQuantKernel(
 
     #pragma unroll
     for (int v = 0; v < VECS; v++) {
+      if ((v * 32 + lane) * 4 >= K_DIM) continue;
       float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&raw[v].x));
       float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&raw[v].y));
       *reinterpret_cast<uint32_t*>(dstRow + (v * 32 + lane) * 4) =
@@ -938,7 +995,7 @@ __device__ __forceinline__ void updateAttentionMax(
 //           3 = E4M3 with 8x gain, 4 = INT8 with prebalanced V and OUT.
 // ============================================================================
 
-template<bool HAS_MASK, int Q_SPLITS, int NWARPS, int MIN_BLKS, int BKV = 64, int Q_OVL = 0, int OUT_MODE = 2>
+template<bool HAS_MASK, int Q_SPLITS, int NWARPS, int MIN_BLKS, int BKV = 64, int Q_OVL = 0, int OUT_MODE = 2, int CHANNELS = 384, bool ROTATED = false>
 __global__ void __launch_bounds__(NWARPS * 32, MIN_BLKS)
 megaFusedAttn19Fp16Grp32Kernel(
   const half* __restrict__ QKV,
@@ -948,7 +1005,7 @@ megaFusedAttn19Fp16Grp32Kernel(
   float* __restrict__ O_grp_scale,       // [12, Mp_alloc] column-major Grp32 scale (OUT_MODE==2)
   int Mp_alloc
 ) {
-  constexpr int C_DIM = 384;
+  const int C_DIM = CHANNELS != 0 ? CHANNELS : static_cast<int>(gridDim.y) * 32;
   constexpr int QKV_STRIDE = 32;
   constexpr int S = 361;
   constexpr int S_PAD = 384;
@@ -993,7 +1050,14 @@ megaFusedAttn19Fp16Grp32Kernel(
 
   // On Ampere, load K directly into the rotary transform while staging
   // V asynchronously. Other architectures prefetch both matrices.
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ != 860
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+  constexpr bool directKey = !ROTATED;
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+  constexpr bool directKey = !ROTATED && CHANNELS == 0;
+#else
+  constexpr bool directKey = false;
+#endif
+  if constexpr (!directKey) {
   // Overlap V cp.async behind K RoPE
   #pragma unroll
   for (int i = tid; i < S * 4; i += NTHREADS) {
@@ -1003,7 +1067,7 @@ megaFusedAttn19Fp16Grp32Kernel(
     cp_async16(&kSmem[swz], Kbase + (size_t)row * QKV_STRIDE + (chunk << 3));
   }
   asm volatile("cp.async.commit_group;\n");
-#endif
+  }
   #pragma unroll
   for (int i = tid; i < S * 4; i += NTHREADS) {
     int row = i >> 2;
@@ -1019,11 +1083,10 @@ megaFusedAttn19Fp16Grp32Kernel(
     *reinterpret_cast<uint4*>(&kSmem[swz]) = make_uint4(0, 0, 0, 0);
     *reinterpret_cast<uint4*>(&vSmem[swz]) = make_uint4(0, 0, 0, 0);
   }
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ != 860
-  asm volatile("cp.async.wait_group 1;\n");
-  __syncthreads();
-
-#endif
+  if constexpr (!directKey && !ROTATED) {
+    asm volatile("cp.async.wait_group 1;\n");
+    __syncthreads();
+  }
 
   auto is_valid_pos = [&](int pos) -> bool {
     if constexpr (HAS_MASK) {
@@ -1040,18 +1103,18 @@ megaFusedAttn19Fp16Grp32Kernel(
   constexpr bool DO_Q_OVL = (Q_OVL == 1) && (QTILES_PER_WARP == 1) && (!HAS_MASK);
 
   // In-place 128-bit FP16 2D RoPE on kSmem
-  {
+  if constexpr (!ROTATED) {
     constexpr int ROW_STEP = NTHREADS >> 2;
     const int row_grp = tid >> 2;
     for (int base = 0; base < S; base += ROW_STEP) {
       int row = base + row_grp;
       if (row < S) {
         int swz = (row << 5) | ((q4 ^ bankXor64(row)) << 3);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
-        uint4 kv = __ldg(reinterpret_cast<const uint4*>(Kbase + (size_t)row * QKV_STRIDE + q4 * 8));
-#else
-        uint4 kv = *reinterpret_cast<const uint4*>(&kSmem[swz]);
-#endif
+        uint4 kv;
+        if constexpr (directKey)
+          kv = __ldg(reinterpret_cast<const uint4*>(Kbase + (size_t)row * QKV_STRIDE + q4 * 8));
+        else
+          kv = *reinterpret_cast<const uint4*>(&kSmem[swz]);
         uint4 cs_u = __ldg(reinterpret_cast<const uint4*>(ropeHead + row * 16 + q4 * 4));
         *reinterpret_cast<uint4*>(&kSmem[swz]) = make_uint4(
           apply_rope_fp16x2(kv.x, cs_u.x), apply_rope_fp16x2(kv.y, cs_u.y),
@@ -1066,7 +1129,11 @@ megaFusedAttn19Fp16Grp32Kernel(
       const bool live = (r < S);
       const int r_safe = live ? r : 0;
       uint4 qv  = live ? __ldg(reinterpret_cast<const uint4*>(Qbase + (size_t)r_safe * QKV_STRIDE + q4 * 8)) : make_uint4(0, 0, 0, 0);
-      uint4 csu = live ? __ldg(reinterpret_cast<const uint4*>(ropeHead + 12 * S * 16 + r_safe * 16 + q4 * 4)) : make_uint4(0, 0, 0, 0);
+      if constexpr (ROTATED) {
+        o0 = qv.x; o1 = qv.y; o2 = qv.z; o3 = qv.w;
+        return;
+      }
+      uint4 csu = live ? __ldg(reinterpret_cast<const uint4*>(ropeHead + (C_DIM / 32) * S * 16 + r_safe * 16 + q4 * 4)) : make_uint4(0, 0, 0, 0);
       if (live) {
         __half2 s0 = __hmul2(*reinterpret_cast<__half2*>(&qv.x), scH2);
         __half2 s1 = __hmul2(*reinterpret_cast<__half2*>(&qv.y), scH2);
@@ -1134,7 +1201,7 @@ megaFusedAttn19Fp16Grp32Kernel(
 
     constexpr bool USE_PEEL_BOTH = (!HAS_MASK) && (QTILES_PER_WARP == 1 || BKV <= 96);
     constexpr bool USE_PV_BPREF  = (!HAS_MASK) && (QTILES_PER_WARP == 1 && BKV <= 96);
-    constexpr bool USE_RAW_EP    = (!HAS_MASK);
+    constexpr bool USE_RAW_EP    = (!HAS_MASK) || CHANNELS == 0;
 
     auto run_tile = [&](int tile, auto firstTag, auto lastTag) {
       constexpr int F_MODE = decltype(firstTag)::value;
@@ -1404,7 +1471,7 @@ megaFusedAttn19Fp16Grp32Kernel(
 //   - 2x fewer SMEM ldmatrix instructions for BOTH K and V!
 // ============================================================================
 
-template<bool HAS_MASK, int Q_SPLITS, int NWARPS, int MIN_BLKS, int BKV = 64, int OUT_MODE = 2>
+template<bool HAS_MASK, int Q_SPLITS, int NWARPS, int MIN_BLKS, int BKV = 64, int OUT_MODE = 2, int CHANNELS = 384>
 __global__ void __launch_bounds__(NWARPS * 32, MIN_BLKS)
 megaFusedAttn19Fp16_2QKernel(
   const half* __restrict__ QKV,
@@ -1414,7 +1481,7 @@ megaFusedAttn19Fp16_2QKernel(
   float* __restrict__ O_grp_scale,
   int Mp_alloc
 ) {
-  constexpr int C_DIM = 384;
+  const int C_DIM = CHANNELS != 0 ? CHANNELS : static_cast<int>(gridDim.y) * 32;
   constexpr int QKV_STRIDE = 32;
   constexpr int S = 361;
   constexpr int S_PAD = 384;
@@ -1509,7 +1576,7 @@ megaFusedAttn19Fp16_2QKernel(
       const bool live = (r < S);
       const int r_safe = live ? r : 0;
       uint4 qv  = live ? __ldg(reinterpret_cast<const uint4*>(Qbase + (size_t)r_safe * QKV_STRIDE + q4 * 8)) : make_uint4(0, 0, 0, 0);
-      uint4 csu = live ? __ldg(reinterpret_cast<const uint4*>(ropeHead + 12 * S * 16 + r_safe * 16 + q4 * 4)) : make_uint4(0, 0, 0, 0);
+      uint4 csu = live ? __ldg(reinterpret_cast<const uint4*>(ropeHead + (C_DIM / 32) * S * 16 + r_safe * 16 + q4 * 4)) : make_uint4(0, 0, 0, 0);
       if (live) {
         __half2 s0 = __hmul2(*reinterpret_cast<__half2*>(&qv.x), scH2);
         __half2 s1 = __hmul2(*reinterpret_cast<__half2*>(&qv.y), scH2);
@@ -1876,7 +1943,25 @@ __device__ __forceinline__ void mma_gemm_16832(half d[4], const uint32_t a[4], c
 #endif
 }
 
-template<int K_DIM, int N_DIM, bool ADD_RES, int BM, int BN, int WM_W, int WN_W, bool SWIZZLE, int MB, int STAGES, bool DIRECT_EP, bool PREF_AB, bool FP8>
+// Handle a final 32-channel half tile (e.g. C=96) without extending the
+// tensor stride, padding weights, or computing an extra attention head.
+template<int K, int Rows, int Threads>
+__device__ __forceinline__ void loadPartialK64(int8_t* smem, const int8_t* src, int kOff) {
+  static_assert(K % 64 == 32);
+  #pragma unroll
+  for(int i = threadIdx.x; i < Rows*4; i += Threads) {
+    const int row = i >> 2;
+    const int col = i & 3;
+    const int k = kOff + col*16;
+    int8_t* dst = smem + row*64 + (col ^ bankXor64(row))*16;
+    if(k < K)
+      cp_async16(dst,src + (size_t)row*K + k);
+    else
+      *reinterpret_cast<int4*>(dst) = make_int4(0,0,0,0);
+  }
+}
+
+template<int K_DIM, int N_DIM, bool ADD_RES, int BM, int BN, int WM_W, int WN_W, bool SWIZZLE, int MB, int STAGES, bool DIRECT_EP, bool PREF_AB, bool FP8, bool ROTATE = false>
 __global__ void __launch_bounds__(WM_W * WN_W * 32, MB)
 fusedInt8GemmTileKernel(
   const int8_t* __restrict__ A,
@@ -1884,7 +1969,7 @@ fusedInt8GemmTileKernel(
   const int8_t* __restrict__ W,
   const float*  __restrict__ sW,
   half* __restrict__ D,
-  int M
+  int M, const half2* __restrict__ rope = nullptr
 ) {
   constexpr int NTH = WM_W * WN_W * 32;
   constexpr int WM = BM / WM_W;
@@ -1939,7 +2024,10 @@ fusedInt8GemmTileKernel(
   constexpr int W_FULL = W_VEC / NTH, W_REM = W_VEC % NTH;
   auto load_stage = [&](int stage, int kStage) {
     const int kOff = kStage * 64;
-    if constexpr (A_VEC == 512 && W_VEC == 512 && NTH == 256) {
+    if constexpr (K_DIM % 64 != 0) {
+      loadPartialK64<K_DIM,BM,NTH>(smem.main.a[stage],A + (size_t)mBase*K_DIM,kOff);
+      loadPartialK64<K_DIM,BN,NTH>(smem.main.w[stage],W + (size_t)nBase*K_DIM,kOff);
+    } else if constexpr (A_VEC == 512 && W_VEC == 512 && NTH == 256) {
       #pragma unroll
       for (int i = 0; i < 2; i++) {
         int idx = tid + i * 256, r = idx >> 2, c = idx & 3, sw = (r << 6) | ((c ^ bankXor64(r)) << 4);
@@ -2076,7 +2164,7 @@ fusedInt8GemmTileKernel(
     }
   };
 
-  constexpr int K_STAGES = K_DIM / 64;
+  constexpr int K_STAGES = (K_DIM + 63) / 64;
   if constexpr (STAGES == 3) {
     load_stage(0, 0);
     load_stage(1, 1);
@@ -2105,8 +2193,29 @@ fusedInt8GemmTileKernel(
     }
   }
 
+  // For short QKV projections it can be cheaper to do RoPE here once
+  // than to reload and rotate every key in each attention split.
+  auto rotate = [&](uint4 v, int r, int c) {
+    if constexpr (ROTATE) {
+      static_assert(!ADD_RES && N_DIM == 3*K_DIM && DIRECT_EP && !FP8);
+      if (c < 2*K_DIM) {
+        const int head = (c < K_DIM ? c + K_DIM : c - K_DIM) >> 5;
+        const uint4 cs = __ldg(reinterpret_cast<const uint4*>(rope + (head * 361 + r % 361) * 16 + q4 * 4));
+        if (c < K_DIM) {
+          const half2 gain = __float2half2_rn(0.17677669529663687f * 1.4426950408889634f);
+          half2* p = reinterpret_cast<half2*>(&v);
+          #pragma unroll
+          for (int i = 0; i < 4; i++) p[i] = __hmul2(p[i],gain);
+        }
+        return make_uint4(apply_rope_fp16x2(v.x,cs.x),apply_rope_fp16x2(v.y,cs.y),
+                          apply_rope_fp16x2(v.z,cs.z),apply_rope_fp16x2(v.w,cs.w));
+      }
+    }
+    return v;
+  };
+
   auto address = [&](int row, int col) {
-    if constexpr (N_DIM == 1152) {
+    if constexpr (!ADD_RES && N_DIM == 3 * K_DIM) {
       // Give each attention CTA a contiguous [M, 32] head.
       return D + (size_t)(col & ~31) * M + row * 32 + (col & 31);
     } else {
@@ -2163,7 +2272,7 @@ fusedInt8GemmTileKernel(
         }
       }
       if (live0) {
-        const float sa0 = FP8 ? 1.0f : ((K_DIM == 384 && N_DIM == 384 && !sA) ? 1.f : sA[r0]);
+        const float sa0 = FP8 ? 1.0f : ((K_DIM == N_DIM && !sA) ? 1.f : sA[r0]);
         #pragma unroll
         for (int g = 0; g < NT / 4; g++) {
           uint32_t v0 = pack_h2((float)acc[mr][4*g+0][0]*sa0*sw2[4*g+0].x, (float)acc[mr][4*g+0][1]*sa0*sw2[4*g+0].y);
@@ -2177,11 +2286,11 @@ fusedInt8GemmTileKernel(
             #pragma unroll
             for (int k = 0; k < 4; k++) vh[k] = __hadd2(ch[k], vh[k]);
           }
-          *reinterpret_cast<uint4*>(address(r0, nBase + wn * WN + g * 32 + q4 * 8)) = val;
+          *reinterpret_cast<uint4*>(address(r0, nBase + wn * WN + g * 32 + q4 * 8)) = rotate(val,r0,nBase + wn * WN + g * 32);
         }
       }
       if (live1) {
-        const float sa1 = FP8 ? 1.0f : ((K_DIM == 384 && N_DIM == 384 && !sA) ? 1.f : sA[r1]);
+        const float sa1 = FP8 ? 1.0f : ((K_DIM == N_DIM && !sA) ? 1.f : sA[r1]);
         #pragma unroll
         for (int g = 0; g < NT / 4; g++) {
           uint32_t v0 = pack_h2((float)acc[mr][4*g+0][2]*sa1*sw2[4*g+0].x, (float)acc[mr][4*g+0][3]*sa1*sw2[4*g+0].y);
@@ -2195,7 +2304,7 @@ fusedInt8GemmTileKernel(
             #pragma unroll
             for (int k = 0; k < 4; k++) vh[k] = __hadd2(ch[k], vh[k]);
           }
-          *reinterpret_cast<uint4*>(address(r1, nBase + wn * WN + g * 32 + q4 * 8)) = val;
+          *reinterpret_cast<uint4*>(address(r1, nBase + wn * WN + g * 32 + q4 * 8)) = rotate(val,r1,nBase + wn * WN + g * 32);
         }
       }
     }
@@ -2209,7 +2318,7 @@ fusedInt8GemmTileKernel(
       for (int hr = 0; hr < 2; hr++) {
         int local_r = wm * WM + mr * 16 + hr * 8 + gr;
         int global_r = mBase + local_r;
-        float sa = FP8 ? 1.0f : ((global_r < M) ? ((K_DIM == 384 && N_DIM == 384 && !sA) ? 1.f : sA[global_r]) : 0.0f);
+        float sa = FP8 ? 1.0f : ((global_r < M) ? ((K_DIM == N_DIM && !sA) ? 1.f : sA[global_r]) : 0.0f);
         #pragma unroll
         for (int nt = 0; nt < NT; nt++) {
           float2 sw = __ldg(reinterpret_cast<const float2*>(sW + nBase + wn * WN + nt * 8 + q4 * 2));
@@ -2254,7 +2363,7 @@ fusedInt8GemmTileKernel(
 // FUSED DUAL-FFN INT8 (384 -> 1152x2) + SwiGLU -> Direct Group-64 / Group-128 INT8
 // ============================================================================
 
-template<int C_DIM, int FFN_DIM, int BM, int WM_W, int MB, int STAGES>
+template<int C_DIM, int FFN_DIM, int BM, int WM_W, int MB, int STAGES, bool OVERLAP = false>
 __global__ void __launch_bounds__(WM_W * 2 * 32, MB)
 dualFfnWmGrp64Int8Kernel(
   const int8_t* __restrict__ A,
@@ -2294,7 +2403,11 @@ dualFfnWmGrp64Int8Kernel(
 
   auto ld = [&](int st, int ks) {
     const int kOff = ks * 64;
-    if constexpr (A_VEC == 512 && W_VEC == 256 && NTH == 256) {
+    if constexpr (C_DIM % 64 != 0) {
+      loadPartialK64<C_DIM,BM,NTH>(smem.a[st],A + (size_t)mBase*C_DIM,kOff);
+      loadPartialK64<C_DIM,64,NTH>(smem.wu[st],W_up,kOff);
+      loadPartialK64<C_DIM,64,NTH>(smem.wg[st],W_gt,kOff);
+    } else if constexpr (A_VEC == 512 && W_VEC == 256 && NTH == 256) {
       int r0 = tid >> 2, c0 = tid & 3, sw0 = (r0 << 6) | ((c0 ^ bankXor64(r0)) << 4);
       int r1 = r0 + 64, sw1 = (r1 << 6) | ((c0 ^ bankXor64(r1)) << 4);
       cp_async16(&smem.a[st][sw0],  A    + (size_t)(mBase + r0) * C_DIM + kOff + (c0 << 4));
@@ -2394,7 +2507,7 @@ dualFfnWmGrp64Int8Kernel(
     }
   };
 
-  constexpr int KS = C_DIM / 64;
+  constexpr int KS = (C_DIM + 63) / 64;
   if constexpr (STAGES == 3) {
     ld(0, 0); ld(1, 1);
     #pragma unroll
@@ -2410,16 +2523,27 @@ dualFfnWmGrp64Int8Kernel(
     #pragma unroll
     for (int ks = 0; ks < KS; ks++) {
       int cur = ks & 1;
-      if (ks + 1 < KS) { ld(cur ^ 1, ks + 1); asm volatile("cp.async.wait_group 1;\n"); }
-      else             { asm volatile("cp.async.wait_group 0;\n"); }
-      __syncthreads();
-      comp(cur);
-      if (ks + 1 < KS) __syncthreads();
+      if constexpr (OVERLAP) {
+        // The previous stage is free once every warp reaches this barrier.
+        // Prefetch while computing instead of taking two barriers per step.
+        asm volatile("cp.async.wait_group 0;\n");
+        __syncthreads();
+        if (ks + 1 < KS) ld(cur ^ 1, ks + 1);
+        comp(cur);
+      } else {
+        if (ks + 1 < KS) { ld(cur ^ 1, ks + 1); asm volatile("cp.async.wait_group 1;\n"); }
+        else             { asm volatile("cp.async.wait_group 0;\n"); }
+        __syncthreads();
+        comp(cur);
+        if (ks + 1 < KS) __syncthreads();
+      }
     }
   }
 
-  __syncthreads();
+  if constexpr (!OVERLAP) __syncthreads();
   float* s_mx = reinterpret_cast<float*>(smem.a[0]);
+  // Stage KS % STAGES precedes the last sync, even when KS is odd.
+  half2* pairMax = reinterpret_cast<half2*>(smem.a[KS % STAGES]);
   float2 swu[4], swg[4];
   #pragma unroll
   for (int nt = 0; nt < 4; nt++) {
@@ -2429,6 +2553,7 @@ dualFfnWmGrp64Int8Kernel(
     swu[nt].x *= 0.5f; swu[nt].y *= 0.5f;
   }
   __half2 hp[MR * 2][4];
+  half2 prevPeak;
   #pragma unroll
   for (int mr = 0; mr < MR; mr++) {
     #pragma unroll
@@ -2450,11 +2575,22 @@ dualFfnWmGrp64Int8Kernel(
         hp[ridx][nt] = live ? __floats2half2_rn(su0 * g0, su1 * g1) : __float2half2_rn(0.0f);
         hmx = __hmax2(hmx, __habs2(hp[ridx][nt]));
       }
-      float2 mf = __half22float2(hmx);
-      float mx = fmaxf(mf.x, mf.y);
-      mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 1));
-      mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 2));
-      if (q4 == 0) s_mx[wn * BM + lr] = mx;
+      if constexpr (OVERLAP) {
+        static_assert(WM == 32);
+        if (hr == 0) prevPeak = hmx;
+        else {
+          half2 m = __hmax2(__lows2half2(prevPeak,hmx),__highs2half2(prevPeak,hmx));
+          m = __hmax2(m,__shfl_xor_sync(0xffffffffu,m,1));
+          m = __hmax2(m,__shfl_xor_sync(0xffffffffu,m,2));
+          if (q4 == 0) pairMax[wm*32 + mr*16 + gr*2 + wn] = m;
+        }
+      } else {
+        float2 mf = __half22float2(hmx);
+        float mx = fmaxf(mf.x, mf.y);
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 1));
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 2));
+        if (q4 == 0) s_mx[wn * BM + lr] = mx;
+      }
     }
   }
   __syncthreads();
@@ -2466,7 +2602,13 @@ dualFfnWmGrp64Int8Kernel(
       int lr = wm*WM + mr*16 + hr*8 + gr;
       int gr_out = mBase + lr;
       bool live = (gr_out < M);
-      float mx = fmaxf(s_mx[lr], s_mx[BM + lr]);
+      float mx;
+      if constexpr (OVERLAP) {
+        const half2* peak = pairMax + wm*32 + mr*16 + gr*2;
+        half2 both = __hmax2(peak[0],peak[1]);
+        mx = hr == 0 ? __low2float(both) : __high2float(both);
+      } else
+        mx = fmaxf(s_mx[lr], s_mx[BM + lr]);
       float mxC = fmaxf(mx, 1e-12f);
       float sc = live ? (mxC * (1.0f / 127.0f)) : 0.0f;
       float inv_s = live ? (127.0f * fast_rcp(mxC)) : 0.0f;
@@ -3475,7 +3617,7 @@ dualFfnWm64OutKernel(
 // Group-32 INT8 OUT GEMM (+Residual), Group-64 & Group-128 INT8 DOWN GEMM (+Residual)
 // ============================================================================
 
-template<int K_DIM, int N_DIM, int BM, int BN, int WM_W, int WN_W, int STAGES, int MB = 2, int UNR = 4>
+template<int K_DIM, int N_DIM, int BM, int BN, int WM_W, int WN_W, int STAGES, int MB = 2, int UNR = 4, bool OVERLAP = false>
 __global__ void __launch_bounds__(WM_W * WN_W * 32, MB)
 gemmOutGrp32Kernel(
   const int8_t* __restrict__ A,
@@ -3503,7 +3645,10 @@ gemmOutGrp32Kernel(
 
   auto ld = [&](int st, int ks) {
     const int kOff = ks * 64;
-    if constexpr (A_VEC == 512 && NTH == 256 && W_VEC == 512) {
+    if constexpr (K_DIM % 64 != 0) {
+      loadPartialK64<K_DIM,BM,NTH>(smem.a[st],A + (size_t)mBase*K_DIM,kOff);
+      loadPartialK64<K_DIM,BN,NTH>(smem.w[st],W + (size_t)nBase*K_DIM,kOff);
+    } else if constexpr (A_VEC == 512 && NTH == 256 && W_VEC == 512) {
       #pragma unroll
       for (int i = 0; i < 2; i++) {
         int idx = tid + i * 256, r = idx >> 2, c = idx & 3, sw = (r << 6) | ((c ^ bankXor64(r)) << 4);
@@ -3571,6 +3716,7 @@ gemmOutGrp32Kernel(
       int r00 = mBase + wm * WM + gr, r01 = r00 + 8, r10 = r00 + 16, r11 = r00 + 24;
       #pragma unroll
       for (int kk = 0; kk < 2; kk++) {
+        if constexpr (K_DIM % 64 != 0) if (ks * 2 + kk >= K_DIM / 32) continue;
         const float* sCol = sA_col + (size_t)(ks * 2 + kk) * Mp_alloc;
         float sa00 = (r00 < M) ? __ldg(sCol + r00) : 0.0f;
         float sa01 = (r01 < M) ? __ldg(sCol + r01) : 0.0f;
@@ -3616,6 +3762,7 @@ gemmOutGrp32Kernel(
     } else {
       #pragma unroll
       for (int kk = 0; kk < 2; kk++) {
+        if constexpr (K_DIM % 64 != 0) if (ks * 2 + kk >= K_DIM / 32) continue;
         const float* sCol = sA_col + (size_t)(ks * 2 + kk) * Mp_alloc;
         uint32_t aF[MR][4];
         float sa0[MR], sa1[MR];
@@ -3651,7 +3798,7 @@ gemmOutGrp32Kernel(
     }
   };
 
-  constexpr int KS = K_DIM / 64;
+  constexpr int KS = (K_DIM + 63) / 64;
   if constexpr (STAGES == 3) {
     ld(0, 0); ld(1, 1);
     #pragma unroll UNR
@@ -3667,11 +3814,20 @@ gemmOutGrp32Kernel(
     #pragma unroll UNR
     for (int ks = 0; ks < KS; ks++) {
       int cur = ks & 1;
-      if (ks + 1 < KS) { ld(cur ^ 1, ks + 1); asm volatile("cp.async.wait_group 1;\n"); }
-      else             { asm volatile("cp.async.wait_group 0;\n"); }
-      __syncthreads();
-      comp(cur, ks);
-      if (ks + 1 < KS) __syncthreads();
+      if constexpr (OVERLAP) {
+        // The previous stage is free once every warp reaches this barrier.
+        // Prefetch while computing instead of taking two barriers per step.
+        asm volatile("cp.async.wait_group 0;\n");
+        __syncthreads();
+        if (ks + 1 < KS) ld(cur ^ 1, ks + 1);
+        comp(cur, ks);
+      } else {
+        if (ks + 1 < KS) { ld(cur ^ 1, ks + 1); asm volatile("cp.async.wait_group 1;\n"); }
+        else             { asm volatile("cp.async.wait_group 0;\n"); }
+        __syncthreads();
+        comp(cur, ks);
+        if (ks + 1 < KS) __syncthreads();
+      }
     }
   }
 
@@ -3847,7 +4003,7 @@ gemmOutGrp32W16Kernel(
   }
 }
 
-template<int K_DIM, int N_DIM, int BM, int BN, int WM_W, int WN_W, int STAGES, int MB = 2, int UNR = 18>
+template<int K_DIM, int N_DIM, int BM, int BN, int WM_W, int WN_W, int STAGES, int MB = 2, int UNR = 18, bool OVERLAP = false>
 __global__ void __launch_bounds__(WM_W * WN_W * 32, MB)
 gemmDnGrp64Kernel(
   const int8_t* __restrict__ A,
@@ -4026,11 +4182,20 @@ gemmDnGrp64Kernel(
     #pragma unroll UNR
     for (int ks = 0; ks < KS; ks++) {
       int cur = ks & 1;
-      if (ks + 1 < KS) { ld(cur ^ 1, ks + 1); asm volatile("cp.async.wait_group 1;\n"); }
-      else             { asm volatile("cp.async.wait_group 0;\n"); }
-      __syncthreads();
-      comp(cur, ks);
-      if (ks + 1 < KS) __syncthreads();
+      if constexpr (OVERLAP) {
+        // The previous stage is free once every warp reaches this barrier.
+        // Prefetch while computing instead of taking two barriers per step.
+        asm volatile("cp.async.wait_group 0;\n");
+        __syncthreads();
+        if (ks + 1 < KS) ld(cur ^ 1, ks + 1);
+        comp(cur, ks);
+      } else {
+        if (ks + 1 < KS) { ld(cur ^ 1, ks + 1); asm volatile("cp.async.wait_group 1;\n"); }
+        else             { asm volatile("cp.async.wait_group 0;\n"); }
+        __syncthreads();
+        comp(cur, ks);
+        if (ks + 1 < KS) __syncthreads();
+      }
     }
   }
 
@@ -5901,6 +6066,17 @@ struct DenseGemmPlan {
   bool scaleFp16 = false;
   float betaVal = 0.0f;
 
+  // The b11 stem and heads use FP32 accumulation with transposed weights.
+  // Plan batches lazily so the maximum batch need not be known here.
+  bool fixedFp32(cublasLtHandle_t lt, int K, int N) {
+    constexpr int rows = ((gemmQueryBatch * 361 + 127) / 128) * 128;
+    cublasLtMatrixLayoutOpaque_t x, y;
+    if (cublasLtMatrixLayoutInit(&x, CUDA_R_16F, K, rows, K) != CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatrixLayoutInit(&y, CUDA_R_16F, N, rows, N) != CUBLAS_STATUS_SUCCESS)
+      return false;
+    return selectGemm(lt, desc, layA, &x, &y, algo, [&](auto valid) { return valid(layB, layC); });
+  }
+
   // Must be called with g_fcGlobalMutex held!
   void initLocked(int gpuIdx, cublasLtHandle_t lt, void* ws, size_t wsSize,
                   int M, int N, int K, float beta,
@@ -5918,17 +6094,23 @@ struct DenseGemmPlan {
     FC_CHECK_LT(cublasLtMatrixLayoutCreate(&layB, CUDA_R_16F, K, M, K));
     FC_CHECK_LT(cublasLtMatrixLayoutCreate(&layC, CUDA_R_16F, N, M, N));
 
-    const int bucketB = bucketBatchSize(std::max(1, M / 361));
+    const int bucketB = scaleFp16 ? bucketBatchSize(std::max(1, M / 361)) : 0;
     auto cacheKey = std::make_tuple(gpuIdx, bucketB, N, K, (int)(beta > 0.5f), (int)computeType);
     auto it = g_denseAlgoCache.find(cacheKey);
     if (it != g_denseAlgoCache.end()) {
       cublasLtMatmulHeuristicResult_t chk{};
       if (cublasLtMatmulAlgoCheck(lt, desc, layA, layB, layC, layC, &it->second, &chk) == CUBLAS_STATUS_SUCCESS &&
-          chk.state == CUBLAS_STATUS_SUCCESS && chk.workspaceSize <= wsSize) {
+          chk.state == CUBLAS_STATUS_SUCCESS && chk.workspaceSize <= (scaleFp16 ? wsSize : 0)) {
         algo = it->second;
         initialized = true;
         return;
       }
+    }
+
+    if (!scaleFp16 && fixedFp32(lt, K, N)) {
+      g_denseAlgoCache[cacheKey] = algo;
+      initialized = true;
+      return;
     }
 
     cublasLtMatmulPreference_t pref = nullptr;
@@ -5982,7 +6164,8 @@ struct DenseGemmPlan {
         " nRes=" + std::to_string(nRes) + ")");
     }
     algo = res[bestIdx].algo;
-    g_denseAlgoCache[cacheKey] = algo;
+    // A fallback chosen for this batch must not replace the fixed plan.
+    if (scaleFp16) g_denseAlgoCache[cacheKey] = algo;
     initialized = true;
   }
 
@@ -6236,6 +6419,7 @@ void balancePairEx(
 struct DeviceInnerLayer {
   bool fp8Out = false;
   bool fp8Ug = false;
+  bool fp8Down = false;
   bool staticOut = false;
   half*    norm1_gamma  = nullptr;
   float    norm1_eps    = 1e-6f;
@@ -6301,29 +6485,129 @@ std::map<std::tuple<int, const void*, int>, std::weak_ptr<SharedDeviceWeights>> 
 // SwiGLU computes SiLU(U) * G. Rescale only the linear G branch and
 // compensate in the corresponding Down column, before packing either
 // weight. With RMS-normalized inputs, the two gamma-weighted row norms
-// bound |U*G| / 384. This keeps SiLU(U)*G in range for E4M3 without
+// bound |U*G| / C. This keeps SiLU(U)*G in range for E4M3 without
 // activation calibration or a separate scale tensor in the hot path.
 void balanceFp8Gate(
   std::vector<float>& ug, std::vector<float>& down, const std::vector<float>& gamma
 ) {
+  const int C = static_cast<int>(gamma.size());
+  const int F = static_cast<int>(down.size() / C);
   auto norm = [&](const float* w) {
     double sum = 0.0;
-    for (int j = 0; j < 384; j++) {
+    for (int j = 0; j < C; j++) {
       const double z = static_cast<double>(w[j]) * gamma[j];
       sum += z * z;
     }
     return static_cast<float>(std::sqrt(sum + 1e-20));
   };
-  for (int c = 0; c < 1152; c++) {
-    const float* u = ug.data() + c * 384;
-    float* g = ug.data() + (1152 + c) * 384;
+  for (int c = 0; c < F; c++) {
+    const float* u = ug.data() + c * C;
+    float* g = ug.data() + (F + c) * C;
     const float factor = std::exp2(std::floor(std::log2(0.5f / (norm(u) * norm(g)))));
     const float scale = std::max(1.0f / 4096.0f, std::min(4096.0f, factor));
-    for (int j = 0; j < 384; j++) {
+    for (int j = 0; j < C; j++) {
       g[j] *= scale;
-      down[j * 1152 + c] /= scale;
+      down[j * F + c] /= scale;
     }
   }
+}
+
+void uploadBlocks(
+  SharedDeviceWeights* W, const std::vector<HostOuterBlockDesc>& blocks,
+  int C, int F, const ProjectionPolicy& policy, bool fp16Outer, bool enableMxfp8, cudaStream_t stream
+) {
+  W->blocks.resize(blocks.size());
+  for (size_t b = 0; b < blocks.size(); b++) {
+    const HostOuterBlockDesc& srcB = blocks[b];
+    DeviceOuterBlock& dstB = W->blocks[b];
+    dstB.pre_scale  = allocAndUpload(srcB.preScale, W->owned);
+    dstB.pre_bias   = allocAndUpload(srcB.preBias, W->owned);
+    dstB.pre_act    = srcB.preAct;
+    dstB.post_scale = allocAndUpload(srcB.postScale, W->owned);
+    dstB.post_bias  = allocAndUpload(srcB.postBias, W->owned);
+    dstB.post_act   = srcB.postAct;
+
+    if (fp16Outer) {
+      dstB.w_pre_h  = allocAndUploadHalf(srcB.wPre, W->owned);
+      dstB.w_post_h = allocAndUploadHalf(srcB.wPost, W->owned);
+    } else if (!srcB.wPre.empty()) {
+      packMatrix8BitOnGpu(srcB.wPre,  C, (2 * C), dstB.w_pre_i8,  dstB.s_pre_i8,  W->owned, stream);
+      packMatrix8BitOnGpu(srcB.wPost, (2 * C), C, dstB.w_post_i8, dstB.s_post_i8, W->owned, stream);
+    }
+
+    dstB.inner.resize(srcB.inner.size());
+    for (size_t i = 0; i < srcB.inner.size(); i++) {
+      const HostInnerLayerDesc& srcL = srcB.inner[i];
+      DeviceInnerLayer& dstL = dstB.inner[i];
+      dstL.norm1_gamma  = allocAndUploadHalf(srcL.norm1Gamma, W->owned);
+      dstL.norm1_eps    = srcL.norm1Eps;
+      // K is contiguous, Q is in lane order. Keep the two table layouts
+      // together, shared across all batch sizes and inference streams.
+      const size_t ropeSize = srcL.ropeCosSin19.size();
+      std::vector<float> rope = srcL.ropeCosSin19;
+      rope.resize(2 * ropeSize);
+      for (size_t j = 0; j < ropeSize; j++)
+        rope[ropeSize + j] = srcL.ropeCosSin19[laneOrder32(static_cast<int>(j))];
+      dstL.rope_cos_sin = allocAndUploadHalf2(rope, W->owned);
+      dstL.norm2_gamma  = allocAndUploadHalf(srcL.norm2Gamma, W->owned);
+      dstL.norm2_eps    = srcL.norm2Eps;
+
+      std::vector<float> wQkvBal = srcL.wQkv;
+      std::vector<float> wOutBal = srcL.wOut;
+      // For static OUT, approximate the V channel's standard deviation
+      // by the L2 norm of its gamma-weighted row. Fold the inverse
+      // change of scale into OUT. Attention multiplies by 32 before
+      // rounding, so the half-valued V tensor stays near unit scale.
+      const unsigned bit = 1u << (i % 32);
+      dstL.staticOut = (policy.staticOut & bit) != 0;
+      if (dstL.staticOut) {
+        for (int c = 0; c < C; c++) {
+          float* v = wQkvBal.data() + ((2 * C) + c) * C;
+          double ss = 0.0;
+          for (int k = 0; k < C; k++) {
+            float w = v[k] * srcL.norm1Gamma[k];
+            ss += w * w;
+          }
+          const float step = std::max(1e-8f, static_cast<float>(std::sqrt(ss)) * policy.clip / 127.0f);
+          for (int k = 0; k < C; k++) {
+            v[k] /= 32.0f * step;
+            wOutBal[k * C + c] *= step;
+          }
+        }
+      } else {
+        balancePairEx(wQkvBal.data() + (size_t)(2 * C) * C, C, C, wOutBal.data(), C, 0.5f, true, 4.0f);
+      }
+
+      packMatrix8BitOnGpu(wQkvBal, 3 * C, C, dstL.w_qkv, dstL.s_qkv, W->owned, stream, WeightLayout::Qkv);
+      dstL.fp8Out = (policy.fp8Out & bit) != 0;
+      dstL.fp8Ug = (policy.fp8Ug & bit) != 0;
+      dstL.fp8Down = (policy.fp8Down & bit) != 0;
+      packMatrix8BitOnGpu(wOutBal, C, C, dstL.w_out, dstL.s_out, W->owned, stream,
+                          dstL.fp8Out ? WeightLayout::Fp8Out : WeightLayout::Projection);
+      if (dstL.fp8Down) {
+        std::vector<float> ug = srcL.wUg;
+        std::vector<float> down = srcL.wDown;
+        balanceFp8Gate(ug, down, srcL.norm2Gamma);
+        if (dstL.fp8Ug) {
+          // Normalize activations before E4M3 conversion. Apply gamma
+          // here, leaving the RMS kernel free of per-channel loads.
+          for (size_t j = 0; j < ug.size(); j++) ug[j] *= srcL.norm2Gamma[j % C];
+        }
+        packMatrix8BitOnGpu(ug, (2 * F), C, dstL.w_ug, dstL.s_ug, W->owned, stream,
+                            dstL.fp8Ug ? WeightLayout::Fp8Ug : WeightLayout::DualFfn);
+        packMatrix8BitOnGpu(down, C, F, dstL.w_down, dstL.s_down, W->owned, stream,
+                            policy.fitDown ? WeightLayout::FittedFp8Down : WeightLayout::Fp8Down);
+      } else {
+        packMatrix8BitOnGpu(srcL.wUg, (2 * F), C, dstL.w_ug, dstL.s_ug, W->owned, stream, WeightLayout::DualFfn);
+        packMatrix8BitOnGpu(srcL.wDown, C, F, dstL.w_down, dstL.s_down, W->owned, stream);
+      }
+      if (enableMxfp8) {
+        packMatrixMxfp8OnGpu(srcL.wDown, C, F, dstL.w_down_mx8, dstL.s_down_mx8, W->owned, stream);
+      }
+    }
+  }
+  for (const auto& B : W->blocks)
+    for (const auto& L : B.inner) W->allInner.push_back(&L);
 }
 
 std::shared_ptr<SharedDeviceWeights> getOrCreateSharedWeights(
@@ -6349,100 +6633,12 @@ std::shared_ptr<SharedDeviceWeights> getOrCreateSharedWeights(
   W->fp16Outer = fp16Outer;
   W->d_w_stem = allocAndUploadHalf(model.wStem, W->owned);
 
-  W->blocks.resize(model.blocks.size());
-  for (size_t b = 0; b < model.blocks.size(); b++) {
-    const HostOuterBlockDesc& srcB = model.blocks[b];
-    DeviceOuterBlock& dstB = W->blocks[b];
-    dstB.pre_scale  = allocAndUpload(srcB.preScale, W->owned);
-    dstB.pre_bias   = allocAndUpload(srcB.preBias, W->owned);
-    dstB.pre_act    = srcB.preAct;
-    dstB.post_scale = allocAndUpload(srcB.postScale, W->owned);
-    dstB.post_bias  = allocAndUpload(srcB.postBias, W->owned);
-    dstB.post_act   = srcB.postAct;
-
-    if (fp16Outer) {
-      dstB.w_pre_h  = allocAndUploadHalf(srcB.wPre, W->owned);
-      dstB.w_post_h = allocAndUploadHalf(srcB.wPost, W->owned);
-    } else {
-      packMatrix8BitOnGpu(srcB.wPre,  384, 768, dstB.w_pre_i8,  dstB.s_pre_i8,  W->owned, stream);
-      packMatrix8BitOnGpu(srcB.wPost, 768, 384, dstB.w_post_i8, dstB.s_post_i8, W->owned, stream);
-    }
-
-    dstB.inner.resize(srcB.inner.size());
-    for (size_t i = 0; i < srcB.inner.size(); i++) {
-      const HostInnerLayerDesc& srcL = srcB.inner[i];
-      DeviceInnerLayer& dstL = dstB.inner[i];
-      dstL.norm1_gamma  = allocAndUploadHalf(srcL.norm1Gamma, W->owned);
-      dstL.norm1_eps    = srcL.norm1Eps;
-      // K is contiguous, Q is in lane order. Keep the two table layouts
-      // together, shared across all batch sizes and inference streams.
-      const size_t ropeSize = srcL.ropeCosSin19.size();
-      std::vector<float> rope = srcL.ropeCosSin19;
-      rope.resize(2 * ropeSize);
-      for (size_t j = 0; j < ropeSize; j++)
-        rope[ropeSize + j] = srcL.ropeCosSin19[laneOrder32(static_cast<int>(j))];
-      dstL.rope_cos_sin = allocAndUploadHalf2(rope, W->owned);
-      dstL.norm2_gamma  = allocAndUploadHalf(srcL.norm2Gamma, W->owned);
-      dstL.norm2_eps    = srcL.norm2Eps;
-
-      std::vector<float> wQkvBal = srcL.wQkv;
-      std::vector<float> wOutBal = srcL.wOut;
-      // On Ampere and Ada the first layer uses a dynamic scale. In the
-      // remaining two, approximate the V channel's standard deviation
-      // by the L2 norm of its gamma-weighted row. Fold the inverse
-      // change of scale into OUT. Attention multiplies by 32 before
-      // rounding, so the half-valued V tensor stays near unit scale.
-      dstL.staticOut = useStaticOut && i != 0;
-      if (dstL.staticOut) {
-        for (int c = 0; c < 384; c++) {
-          float* v = wQkvBal.data() + (768 + c) * 384;
-          double ss = 0.0;
-          for (int k = 0; k < 384; k++) {
-            float w = v[k] * srcL.norm1Gamma[k];
-            ss += w * w;
-          }
-          const float step = std::max(1e-8f, static_cast<float>(std::sqrt(ss)) * 4.0f / 127.0f);
-          for (int k = 0; k < 384; k++) {
-            v[k] /= 32.0f * step;
-            wOutBal[k * 384 + c] *= step;
-          }
-        }
-      } else {
-        balancePairEx(wQkvBal.data() + (size_t)768 * 384, 384, 384, wOutBal.data(), 384, 0.5f, true, 4.0f);
-      }
-
-      packMatrix8BitOnGpu(wQkvBal, 1152, 384, dstL.w_qkv, dstL.s_qkv, W->owned, stream, WeightLayout::Qkv);
-      // Apply the same policy to each NBT3 block. On Ada, avoiding the
-      // row maximum reduction and the output requantization matters
-      // more than an additional E4M3 output projection. Retain INT8 on
-      // the middle up/gate and on all QKV projections for accuracy.
-      dstL.fp8Out = useFastFp8 || (useMixedFp8 && !adaMixed && i == 1);
-      dstL.fp8Ug = useFastFp8 || (adaMixed && i != 1);
-      packMatrix8BitOnGpu(wOutBal, 384, 384, dstL.w_out, dstL.s_out, W->owned, stream,
-                          dstL.fp8Out ? WeightLayout::Fp8Out : WeightLayout::Projection);
-      if (useMixedFp8) {
-        std::vector<float> ug = srcL.wUg;
-        std::vector<float> down = srcL.wDown;
-        balanceFp8Gate(ug, down, srcL.norm2Gamma);
-        if (dstL.fp8Ug) {
-          // Normalize activations before E4M3 conversion. Apply gamma
-          // here, leaving the RMS kernel free of per-channel loads.
-          for (size_t j = 0; j < ug.size(); j++) ug[j] *= srcL.norm2Gamma[j % 384];
-        }
-        packMatrix8BitOnGpu(ug, 2304, 384, dstL.w_ug, dstL.s_ug, W->owned, stream,
-                            dstL.fp8Ug ? WeightLayout::Fp8Ug : WeightLayout::DualFfn);
-        packMatrix8BitOnGpu(down, 384, 1152, dstL.w_down, dstL.s_down, W->owned, stream, WeightLayout::Fp8Down);
-      } else {
-        packMatrix8BitOnGpu(srcL.wUg, 2304, 384, dstL.w_ug, dstL.s_ug, W->owned, stream, WeightLayout::DualFfn);
-        packMatrix8BitOnGpu(srcL.wDown, 384, 1152, dstL.w_down, dstL.s_down, W->owned, stream);
-      }
-      if (enableMxfp8) {
-        packMatrixMxfp8OnGpu(srcL.wDown, 384, 1152, dstL.w_down_mx8, dstL.s_down_mx8, W->owned, stream);
-      }
-    }
-  }
-  for (const auto& B : W->blocks)
-    for (const auto& L : B.inner) W->allInner.push_back(&L);
+  ProjectionPolicy policy;
+  policy.staticOut = useStaticOut ? 6u : 0u;
+  policy.fp8Out = useFastFp8 ? 7u : useMixedFp8 && !adaMixed ? 2u : 0u;
+  policy.fp8Ug = useFastFp8 ? 7u : adaMixed ? 5u : 0u;
+  policy.fp8Down = useMixedFp8 ? 7u : 0u;
+  uploadBlocks(W.get(), model.blocks, 384, 1152, policy, fp16Outer, enableMxfp8, stream);
 
   W->d_tip_scale = allocAndUpload(model.tipScale, W->owned);
   W->d_tip_bias  = allocAndUpload(model.tipBias, W->owned);
@@ -7281,12 +7477,14 @@ struct FastCudaFullEngineImpl {
     };
 
     // 1. Match the projection formats used by each actual inner layer.
-    // Tile width changes the softmax reduction order. Use the 64-key
-    // schedules for the new modes, retaining the legacy search otherwise.
+    // Keep a single softmax reduction schedule across batch buckets in
+    // the default profiles. The two-query kernels (15 and 17) also tile
+    // 64 keys but can round differently from the single-query family.
+    // Explicit legacy modes retain their original search space.
     std::vector<int> topAttn, topAttnFp16;
     {
       std::vector<std::pair<float, int>> sc;
-      std::vector<int> candidates = {0, 1, 2, 3, 8, 10, 13, 15, 17};
+      std::vector<int> candidates = {0, 1, 2, 3, 8, 10, 13};
       if (!useMixedFp8) {
         if (!useStaticOut) {
           candidates.clear();
@@ -7448,7 +7646,10 @@ struct FastCudaFullEngineImpl {
       tv.i8Dn64RmsVar = pickTopK(sc, 1)[0];
 
       sc.clear();
-      for (int v = 0; v < 5; v++) {
+      // Variant 0 folds the token scale into Gate before rounding the
+      // intermediate to half. The warp variants apply it after quantizing.
+      // Keep the same rounding order across all automatic SM86 batch sizes.
+      for (int v = useStaticOut ? 1 : 0; v < 5; v++) {
         float ms = timeGraphInnerLayers([&](const DeviceInnerLayer& L) {
           launchDualFfnGrp128(v, M, d_qbuf, d_row_scale, L.w_ug, L.s_ug, scrI8, d_grp_scale, stream);
         }, e0, e1);
@@ -7546,6 +7747,9 @@ struct FastCudaFullEngineImpl {
       if (const char* envO = std::getenv("KATAGO_FASTCUDA_OUT_MODE")) forceOut = std::atoi(envO);
 
       if (useMixedFp8) forceOut = 1;
+      // The batch tuner may choose a tile or fuse an epilogue, but switching
+      // activation groups as the queue fills changes the quantized model.
+      if (useStaticOut) forceOut = 0;
       TunedVariantSet grpBest = tv;
       grpBest.outMode = 0;
       if (forceOut != 1) {
@@ -7609,6 +7813,7 @@ struct FastCudaFullEngineImpl {
       int forceFfn = -1;
       if (const char* envF = std::getenv("KATAGO_FASTCUDA_FFN_GRP")) forceFfn = std::atoi(envF);
 
+      if (useStaticOut) forceFfn = 128;
       TunedVariantSet bestFfn = tv;
       bool haveBest = false;
       auto considerFfn = [&](const TunedVariantSet& cand) {
@@ -8190,5 +8395,9 @@ size_t FastCudaFullEngine::getOutputBlobBytes() const { return impl->outBlobByte
 FastCudaMode FastCudaFullEngine::getMode() const { return impl->mode; }
 bool FastCudaFullEngine::isMasked() const { return impl->hasMask; }
 std::string FastCudaFullEngine::getConfigSummary() const { return impl->lastSummary; }
+
+#ifdef KATAGO_FASTCUDA
+#include "fastcuda_stack.inc"
+#endif
 
 } // namespace fc

@@ -38,10 +38,8 @@ void customCudaCopyFromHalf(const half* in, float* out, int n, cudaStream_t stre
 void customCudaAddTensorInplace(float* buf, const float* biases, int n, cudaStream_t stream);
 void customCudaAddTensorInplace(half* buf, const half* biases, int n, cudaStream_t stream);
 
-//Batched transpose between NCHW [n,c,xy] and NHWC [n,xy,c] layouts. Used by the ROCm backend to
-//convert the uploaded input tensor to the model's layout before the initial convolution when the
-//two differ, since MIOpen (unlike cuDNN) requires all tensors of a convolution to share one
-//layout. The kernel bodies are only compiled on ROCm, but the declarations are harmless on CUDA.
+// Batched transpose between NCHW [n,c,xy] and NHWC [n,xy,c] layouts.
+// Built for ROCm and FastCUDA when the input and stem layouts differ.
 void customCudaCopyNCHWtoNHWC(const float* in, float* out, int nSize, int cSize, int xySize, cudaStream_t stream);
 void customCudaCopyNCHWtoNHWC(const half* in, half* out, int nSize, int cSize, int xySize, cudaStream_t stream);
 void customCudaCopyNHWCtoNCHW(const float* in, float* out, int nSize, int cSize, int xySize, cudaStream_t stream);

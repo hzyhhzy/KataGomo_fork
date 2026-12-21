@@ -268,7 +268,7 @@ int Version::getKataGoVersionNumberForTrainingData() {
 
 //Codes are permanent once released: never reuse or renumber one, only add new ones.
 int Version::getBackendCodeForTrainingData() {
-#if defined(USE_CUDA_BACKEND)
+#if defined(USE_CUDA_BACKEND) && !defined(KATAGO_FASTCUDA)
   return 1;
 #elif defined(USE_TENSORRT_BACKEND)
   return 2;
@@ -284,7 +284,7 @@ int Version::getBackendCodeForTrainingData() {
   return 7;
 #elif defined(USE_DUMMY_BACKEND)
   return 8;
-#elif defined(USE_FASTCUDA_BACKEND)
+#elif defined(USE_FASTCUDA_BACKEND) || defined(KATAGO_FASTCUDA)
   return 9;
 #else
   #error "No training data backend code for this backend, add one to Version::getBackendCodeForTrainingData"
@@ -296,15 +296,19 @@ string Version::getKataGoVersionFullInfo() {
   out << Version::getKataGoVersionForHelp() << endl;
   out << "Git revision: " << Version::getGitRevision() << endl;
   out << "Compile Time: " << __DATE__ << " " << __TIME__ << endl;
-#if defined(USE_CUDA_BACKEND)
+#if defined(USE_CUDA_BACKEND) && !defined(KATAGO_FASTCUDA)
   out << "Using CUDA backend" << endl;
 #if defined(CUDA_TARGET_VERSION)
 #define STRINGIFY(x) #x
 #define STRINGIFY2(x) STRINGIFY(x)
   out << "Compiled with CUDA version " << STRINGIFY2(CUDA_TARGET_VERSION) << endl;
 #endif
-#elif defined(USE_FASTCUDA_BACKEND)
+#elif defined(USE_FASTCUDA_BACKEND) || defined(KATAGO_FASTCUDA)
+#ifdef KATAGO_FASTCUDA
+  out << "Using FastCUDA backend with native CUDA fallback (SM 8.6 / SM 8.9 / SM 12.0)" << endl;
+#else
   out << "Using FastCUDA backend (SM 8.6 / SM 8.9 / SM 12.0)" << endl;
+#endif
 #if defined(CUDA_TARGET_VERSION)
 #define STRINGIFY(x) #x
 #define STRINGIFY2(x) STRINGIFY(x)
@@ -351,9 +355,9 @@ string Version::getGitRevision() {
 string Version::getGitRevisionWithBackend() {
   string s = string(GIT_REVISION);
 
-#if defined(USE_CUDA_BACKEND)
+#if defined(USE_CUDA_BACKEND) && !defined(KATAGO_FASTCUDA)
   s += "-cuda";
-#elif defined(USE_FASTCUDA_BACKEND)
+#elif defined(USE_FASTCUDA_BACKEND) || defined(KATAGO_FASTCUDA)
   s += "-fastcuda";
 #elif defined(USE_TENSORRT_BACKEND)
   s += "-trt";
