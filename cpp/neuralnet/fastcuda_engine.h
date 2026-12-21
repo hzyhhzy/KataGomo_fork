@@ -12,9 +12,12 @@ typedef struct CUstream_st* cudaStream_t;
 namespace fc {
 
 enum class FastCudaMode {
-  AUTO = 0,           // Default zero-calib PERFECT: INT8 outer + INT8 inner + FP16 MegaAttn-V3
-  INT8_ALL = 1,       // 100% INT8 outer (preConv/postConv) + INT8 inner (QKV/Out/FFN) + FP16 Attn
-  INT8_FP16_OUTER = 2 // FP16 outer (preConv/postConv) + INT8 inner (QKV/Out/FFN) + FP16 Attn (~0.0005 delta)
+  AUTO = 0,             // Select by hardware capability and available device code.
+  INT8_ALL = 1,         // INT8 projections, FP16 attention.
+  INT8_FP16_OUTER = 2,  // FP16 outer projections.
+  MIXED_FP8 = 3,        // Resolved AUTO mode with native E4M3 projections.
+  STATIC_INT8 = 4,      // Resolved AUTO mode on Ampere RTX.
+  FAST_FP8 = 5          // Opt-in E4M3 FFN and OUT. Higher loss than AUTO.
 };
 
 const char* modeToString(FastCudaMode mode);
