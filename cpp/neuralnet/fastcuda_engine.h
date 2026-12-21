@@ -79,6 +79,10 @@ struct StackPlan {
   int sm;
   bool nested;
   ProjectionPolicy policy;
+
+  // Use the same decision when packing the weights and launching RMSNorm.
+  // The original basis was more reliable on narrow networks.
+  bool usesHadamard() const { return !nested && channels >= 192; }
 };
 
 bool supportsE4M3();

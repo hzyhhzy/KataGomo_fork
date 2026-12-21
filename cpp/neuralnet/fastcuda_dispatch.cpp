@@ -1,6 +1,7 @@
 #include "fastcuda_dispatch.h"
 
 #include <cuda_runtime.h>
+#include <cstdint>
 #include <cstdlib>
 #include <map>
 #include <mutex>
@@ -93,6 +94,44 @@ namespace {
 using Blocks = std::vector<std::pair<int,unique_ptr_void>>;
 const NestedBottleneckResidualBlockDesc& nestedBlock(const Blocks::value_type& b) {
   return *static_cast<const NestedBottleneckResidualBlockDesc*>(b.second.get());
+}
+
+// Insert the same orthogonal change of basis on both sides of the dot
+// product. For a row x after RMS normalization and a projection row w,
+// (x D H) (w D H)^T = x w^T, since H H^T = 8 I and D^2 = I / 8.
+// Fold D into gamma, so the only runtime work before INT8 quantization
+// is the 8-point Hadamard transform in rmsnorm8BitRow. Nothing is
+// changed in the residual stream or the attention head layout.
+void rotateInputs(std::vector<float>& w, std::vector<float>& gamma) {
+  const size_t channels = gamma.size();
+  testAssert(channels > 0 && channels % 8 == 0 && w.size() % channels == 0);
+  std::vector<float> diagonal(channels);
+  // Fixed signs break correlations among neighboring channels. Keep
+  // packing independent of the model filename, device and thread order.
+  uint32_t state = 0x9e3779b9u;
+  constexpr float scale = 0.3535533905932738f;
+  for(size_t i = 0; i < channels; i++) {
+    state ^= state << 13;
+    state ^= state >> 17;
+    state ^= state << 5;
+    diagonal[i] = (state >> 31) ? -scale : scale;
+    gamma[i] *= diagonal[i];
+  }
+  for(size_t row = 0; row < w.size(); row += channels) {
+    float* x = w.data() + row;
+    for(size_t i = 0; i < channels; i++)
+      x[i] *= diagonal[i];
+    for(size_t step = 1; step < 8; step *= 2) {
+      for(size_t block = 0; block < channels; block += step * 2) {
+        for(size_t i = block; i < block + step; i++) {
+          const float a = x[i];
+          const float b = x[i+step];
+          x[i] = a+b;
+          x[i+step] = a-b;
+        }
+      }
+    }
+  }
 }
 
 StackPlan choosePlan(Profile profile, int sm, int C, int F, bool nested) {
@@ -192,12 +231,19 @@ std::shared_ptr<Stack> makeStack(
         static_cast<const TransformerAttentionDesc*>(blocks[i].second.get()),
         static_cast<const TransformerFFNDesc*>(blocks[i+1].second.get()),F));
   }
+  if(plan.usesHadamard()) {
+    for(auto& layer : data[0].inner) {
+      rotateInputs(layer.wQkv,layer.norm1Gamma);
+      rotateInputs(layer.wUg,layer.norm2Gamma);
+    }
+  }
   auto result = uploadStack(plan,data,stream);
   if(logger)
     logger->write("FastCUDA stack sm=" + std::to_string(sm) + " C=" + std::to_string(C) +
       " F=" + std::to_string(F) + " staticOut=" + std::to_string(plan.policy.staticOut) +
       " fp8Down=" + std::to_string(plan.policy.fp8Down) +
-      (plan.policy.fitDown ? " (fitted)" : ""));
+      (plan.policy.fitDown ? " (fitted)" : "") +
+      (plan.usesHadamard() ? " Hadamard=8" : ""));
   entry = result;
   return result;
 }

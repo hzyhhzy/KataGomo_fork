@@ -745,7 +745,7 @@ scaleBiasActFp16WarpKernel(
 
 // Each warp reads one residual row and produces a per-token INT8 row.
 // The fused epilogue supplies the same row from shared memory.
-template<int C_DIM, bool FP8 = false, int LANES = 32>
+template<int C_DIM, bool FP8 = false, int LANES = 32, bool Rotate = false>
 __device__ __forceinline__ void rmsnorm8BitRow(
   const half* src, const half* gamma, int8_t* Y, float* rowScale, int row, int M, float eps
 ) {
@@ -782,6 +782,19 @@ __device__ __forceinline__ void rmsnorm8BitRow(
     float2 gb = __half22float2(*reinterpret_cast<const half2*>(&graw.y));
     ss = fmaf(a.x, a.x, fmaf(a.y, a.y, fmaf(b.x, b.x, fmaf(b.y, b.y, ss))));
     float y0 = a.x * ga.x, y1 = a.y * ga.y, y2 = b.x * gb.x, y3 = b.y * gb.y;
+    if constexpr (Rotate) {
+      // The matching weight rows and gamma were prepared by rotateInputs.
+      // Each lane owns four consecutive channels. Adjacent lanes finish
+      // the last butterfly without a second pass over the activations.
+      static_assert(!FP8 && LANES >= 2);
+      const float a0 = y0+y1, a1 = y0-y1, a2 = y2+y3, a3 = y2-y3;
+      y0 = a0+a2; y1 = a1+a3; y2 = a0-a2; y3 = a1-a3;
+      const float sign = (lane & 1) ? -1.0f : 1.0f;
+      y0 = __shfl_xor_sync(group,y0,1,LANES) + sign*y0;
+      y1 = __shfl_xor_sync(group,y1,1,LANES) + sign*y1;
+      y2 = __shfl_xor_sync(group,y2,1,LANES) + sign*y2;
+      y3 = __shfl_xor_sync(group,y3,1,LANES) + sign*y3;
+    }
     vals[v][0] = y0; vals[v][1] = y1; vals[v][2] = y2; vals[v][3] = y3;
     mx = fmaxf(mx, fmaxf(fmaxf(fabsf(y0), fabsf(y1)), fmaxf(fabsf(y2), fabsf(y3))));
   }
@@ -818,7 +831,7 @@ __device__ __forceinline__ void rmsnorm8BitRow(
   }
 }
 
-template<int C_DIM, bool FP8 = false, int LANES = 32>
+template<int C_DIM, bool FP8 = false, int LANES = 32, bool Rotate = false>
 __global__ void __launch_bounds__(256, 4)
 rmsnorm8BitWarpKernel(
   const half* __restrict__ X,
@@ -829,7 +842,7 @@ rmsnorm8BitWarpKernel(
 ) {
   const int row = (blockIdx.x * blockDim.x + threadIdx.x) / LANES;
   if (row >= Mp_alloc) return;
-  rmsnorm8BitRow<C_DIM, FP8, LANES>(X + (size_t)row * C_DIM, gamma, Y, rowScale, row, M, eps);
+  rmsnorm8BitRow<C_DIM, FP8, LANES, Rotate>(X + (size_t)row * C_DIM, gamma, Y, rowScale, row, M, eps);
 }
 
 // ============================================================================

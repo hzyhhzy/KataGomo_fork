@@ -215,7 +215,13 @@ void runStack(const Stack& stack, int batch, half* trunk, bool masked, StackScra
   constexpr bool dedicatedWidth = C == 192 || C == 256;
   auto rms = [&](const half* gamma, float eps) {
     constexpr int lanes = C % 64 != 0 ? 8 : C % 128 != 0 ? 16 : 32;
-    rmsnorm8BitWarpKernel<C,false,lanes><<<b.padded/8,8*lanes,0,s>>>(x,gamma,b.quant,b.rowScale,b.rows,b.padded,eps);
+    auto launch = [&](auto kernel) {
+      kernel<<<b.padded/8,8*lanes,0,s>>>(x,gamma,b.quant,b.rowScale,b.rows,b.padded,eps);
+    };
+    if(p.usesHadamard())
+      launch(rmsnorm8BitWarpKernel<C,false,lanes,true>);
+    else
+      launch(rmsnorm8BitWarpKernel<C,false,lanes>);
   };
   for(const auto& outer : stack.weights.blocks) {
     if constexpr (dedicatedWidth) {
