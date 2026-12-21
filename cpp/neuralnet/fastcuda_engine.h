@@ -68,6 +68,11 @@ struct ProjectionPolicy {
 
 #ifdef KATAGO_FASTCUDA
 struct Stack;
+void evaluateV16(
+  const void* q, const void* k, const void* v, const void* mask, void* out,
+  int batch, int qHeads, int kvHeads, int qStride, int kStride, int vStride, cudaStream_t stream
+);
+
 struct StackPlan {
   int channels;
   int ffn;

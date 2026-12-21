@@ -995,17 +995,32 @@ __device__ __forceinline__ void updateAttentionMax(
 //           3 = E4M3 with 8x gain, 4 = INT8 with prebalanced V and OUT.
 // ============================================================================
 
-template<bool HAS_MASK, int Q_SPLITS, int NWARPS, int MIN_BLKS, int BKV = 64, int Q_OVL = 0, int OUT_MODE = 2, int CHANNELS = 384, bool ROTATED = false>
+// The CUDA path supplies Q and K after RoPE in BSHD order. The quantized
+// stacks instead supply a single buffer in head-major, MMA lane order.
+struct NativeQkv {
+  const half* q;
+  const half* k;
+  const half* v;
+  const half* mask;
+  int queriesPerKV, qStride, kStride, vStride;
+};
+
+template<bool V16>
+using AttentionInput = std::conditional_t<V16,NativeQkv,const half*>;
+
+template<bool HAS_MASK, int Q_SPLITS, int NWARPS, int MIN_BLKS, int BKV = 64, int Q_OVL = 0, int OUT_MODE = 2, int CHANNELS = 384, bool ROTATED = false, bool V16 = false>
 __global__ void __launch_bounds__(NWARPS * 32, MIN_BLKS)
 megaFusedAttn19Fp16Grp32Kernel(
-  const half* __restrict__ QKV,
+  AttentionInput<V16> QKV,
   const half2* __restrict__ ropeCosSin,
   const uint32_t* __restrict__ maskBits, // [B * 12] when HAS_MASK
-  void* __restrict__ O_out,              // int8_t* [Mp_alloc, 384] (OUT_MODE==2) or half* (OUT_MODE==1)
-  float* __restrict__ O_grp_scale,       // [12, Mp_alloc] column-major Grp32 scale (OUT_MODE==2)
+  void* __restrict__ O_out,              // INT8, E4M3, or FP16 for OUT_MODE == 1
+  float* __restrict__ O_grp_scale,       // [heads, Mp_alloc] for OUT_MODE == 2
   int Mp_alloc
 ) {
-  const int C_DIM = CHANNELS != 0 ? CHANNELS : static_cast<int>(gridDim.y) * 32;
+  static_assert(!V16 || (ROTATED && OUT_MODE == 1 && CHANNELS == 0));
+  constexpr int DV = V16 ? 16 : 32;
+  const int C_DIM = CHANNELS != 0 ? CHANNELS : static_cast<int>(gridDim.y) * DV;
   constexpr int QKV_STRIDE = 32;
   constexpr int S = 361;
   constexpr int S_PAD = 384;
@@ -1029,7 +1044,13 @@ megaFusedAttn19Fp16Grp32Kernel(
   half* kSmem;
   half* vSmem;
   uint32_t* s_mBits;
-  if constexpr (!HAS_MASK) {
+  if constexpr (V16) {
+    __shared__ __align__(16) half st[(D + DV) * S_PAD];
+    __shared__ uint32_t packed[MASK_WORDS];
+    kSmem = st;
+    vSmem = st + D * S_PAD;
+    s_mBits = packed;
+  } else if constexpr (!HAS_MASK) {
     __shared__ __align__(16) half st_kv[2 * S_PAD * D]; // 48 KB static
     kSmem = st_kv;
     vSmem = st_kv + S_PAD * D;
@@ -1043,10 +1064,36 @@ megaFusedAttn19Fp16Grp32Kernel(
   }
 
   const size_t rows = (size_t)gridDim.z * S;
-  const half* Qbase = QKV + (h * rows + b * S) * D;
-  const half* Kbase = Qbase + C_DIM * rows;
-  const half* Vbase = Qbase + C_DIM * rows * 2;
-  const half2* ropeHead = ropeCosSin + (size_t)h * S * 16;
+  const half* Qbase;
+  const half* Kbase;
+  const half* Vbase;
+  const half2* ropeHead = nullptr;
+  int kStride = D, vStride = DV;
+  if constexpr (V16) {
+    const int kvHead = h / QKV.queriesPerKV;
+    Qbase = QKV.q + (size_t)b * S * QKV.qStride + h * D;
+    Kbase = QKV.k + (size_t)b * S * QKV.kStride + kvHead * D;
+    Vbase = QKV.v + (size_t)b * S * QKV.vStride + kvHead * DV;
+    kStride = QKV.kStride;
+    vStride = QKV.vStride;
+    if constexpr (HAS_MASK) {
+      for (int i = tid; i < S_PAD; i += NTHREADS) {
+        bool valid = i < S && __half2float(QKV.mask[b*S+i]) > 0.5f;
+        auto word = __ballot_sync(0xffffffff, valid);
+        if (lane == 0) s_mBits[i >> 5] = word;
+      }
+    }
+  } else {
+    Qbase = QKV + (h * rows + b * S) * D;
+    Kbase = Qbase + C_DIM * rows;
+    Vbase = Qbase + C_DIM * rows * 2;
+    ropeHead = ropeCosSin + (size_t)h * S * 16;
+  }
+  auto vIndex = [](int r, int c) {
+    // Two consecutive V16 rows share one 32-channel bank swizzle.
+    if constexpr (V16) return swz_off32(r >> 1, ((r & 1) << 4) + c);
+    else return swz_off32(r,c);
+  };
 
   // On Ampere, load K directly into the rotary transform while staging
   // V asynchronously. Other architectures prefetch both matrices.
@@ -1064,16 +1111,15 @@ megaFusedAttn19Fp16Grp32Kernel(
     int row = i >> 2;
     int chunk = i & 3;
     int swz = (row << 5) | ((chunk ^ bankXor64(row)) << 3);
-    cp_async16(&kSmem[swz], Kbase + (size_t)row * QKV_STRIDE + (chunk << 3));
+    cp_async16(&kSmem[swz], Kbase + (size_t)row * kStride + (chunk << 3));
   }
   asm volatile("cp.async.commit_group;\n");
   }
   #pragma unroll
-  for (int i = tid; i < S * 4; i += NTHREADS) {
-    int row = i >> 2;
-    int chunk = i & 3;
-    int swz = (row << 5) | ((chunk ^ bankXor64(row)) << 3);
-    cp_async16(&vSmem[swz], Vbase + (size_t)row * QKV_STRIDE + (chunk << 3));
+  for (int i = tid; i < S * (DV/8); i += NTHREADS) {
+    const int row = i / (DV/8);
+    const int col = (i % (DV/8)) * 8;
+    cp_async16(&vSmem[vIndex(row,col)],Vbase + (size_t)row * vStride + col);
   }
   asm volatile("cp.async.commit_group;\n");
   for (int i = tid; i < (S_PAD - S) * 4; i += NTHREADS) {
@@ -1081,7 +1127,8 @@ megaFusedAttn19Fp16Grp32Kernel(
     int chunk = i & 3;
     int swz = (row << 5) | ((chunk ^ bankXor64(row)) << 3);
     *reinterpret_cast<uint4*>(&kSmem[swz]) = make_uint4(0, 0, 0, 0);
-    *reinterpret_cast<uint4*>(&vSmem[swz]) = make_uint4(0, 0, 0, 0);
+    if (chunk < DV/8)
+      *reinterpret_cast<uint4*>(&vSmem[vIndex(row,chunk*8)]) = make_uint4(0, 0, 0, 0);
   }
   if constexpr (!directKey && !ROTATED) {
     asm volatile("cp.async.wait_group 1;\n");
@@ -1128,6 +1175,17 @@ megaFusedAttn19Fp16Grp32Kernel(
     auto load_q_row = [&](int r, uint32_t& o0, uint32_t& o1, uint32_t& o2, uint32_t& o3) {
       const bool live = (r < S);
       const int r_safe = live ? r : 0;
+      if constexpr (V16) {
+        // Each lane supplies one pair per group of eight columns.
+        auto pair = [&](int col) {
+          if (!live) return 0u;
+          const half2 a = *reinterpret_cast<const half2*>(Qbase + (size_t)r * QKV.qStride + q4*2 + col);
+          half2 x = __hmul2(a,scH2);
+          return *reinterpret_cast<uint32_t*>(&x);
+        };
+        o0 = pair(0); o1 = pair(8); o2 = pair(16); o3 = pair(24);
+        return;
+      }
       uint4 qv  = live ? __ldg(reinterpret_cast<const uint4*>(Qbase + (size_t)r_safe * QKV_STRIDE + q4 * 8)) : make_uint4(0, 0, 0, 0);
       if constexpr (ROTATED) {
         o0 = qv.x; o1 = qv.y; o2 = qv.z; o3 = qv.w;
@@ -1172,7 +1230,11 @@ megaFusedAttn19Fp16Grp32Kernel(
         auto zero_row = [&](int r) {
           if (r >= S) return;
           int global_row = b * S + r;
-          if constexpr (OUT_MODE == 1) {
+          if constexpr (V16) {
+            #pragma unroll
+            for(int vc = 0; vc < DV; vc += 8)
+              *reinterpret_cast<uint32_t*>(static_cast<half*>(O_out) + (size_t)global_row*C_DIM + h*DV + q4*2 + vc) = 0;
+          } else if constexpr (OUT_MODE == 1) {
             *reinterpret_cast<uint4*>(reinterpret_cast<half*>(O_out) + (size_t)global_row * C_DIM + h * 32 + q4 * 8) = make_uint4(0, 0, 0, 0);
           } else {
             *reinterpret_cast<uint2*>(reinterpret_cast<int8_t*>(O_out) + (size_t)global_row * C_DIM + h * 32 + q4 * 8) = make_uint2(0, 0);
@@ -1324,7 +1386,7 @@ megaFusedAttn19Fp16Grp32Kernel(
           pA[sub][3] = pack_h2(p12, p13);
 #endif
         }
-        if constexpr (USE_PV_BPREF) {
+        if constexpr (USE_PV_BPREF && DV == 32) {
           uint32_t vb0[4], vb1[4];
           int vr0 = kvOff + (2 * c) * 16 + ((lane >> 3) & 1) * 8 + (lane & 7);
           int vc0 = ((lane >> 4) & 1) * 8;
@@ -1347,12 +1409,14 @@ megaFusedAttn19Fp16Grp32Kernel(
             int vr = kvOff + (2 * c + sub) * 16 + ((lane >> 3) & 1) * 8 + (lane & 7);
             int vc = ((lane >> 4) & 1) * 8;
             uint32_t vb[4];
-            ldmatrix_x4_trans(vb[0], vb[1], vb[2], vb[3], &vSmem[swz_off32(vr, vc)]);
+            ldmatrix_x4_trans(vb[0], vb[1], vb[2], vb[3], &vSmem[vIndex(vr,vc)]);
             mma_f16_16816(oAccH[0], pA[sub], vb);
             mma_f16_16816(oAccH[1], pA[sub], vb + 2);
-            ldmatrix_x4_trans(vb[0], vb[1], vb[2], vb[3], &vSmem[swz_off32(vr, 16 + vc)]);
-            mma_f16_16816(oAccH[2], pA[sub], vb);
-            mma_f16_16816(oAccH[3], pA[sub], vb + 2);
+            if constexpr (DV == 32) {
+              ldmatrix_x4_trans(vb[0], vb[1], vb[2], vb[3], &vSmem[swz_off32(vr, 16 + vc)]);
+              mma_f16_16816(oAccH[2], pA[sub], vb);
+              mma_f16_16816(oAccH[3], pA[sub], vb + 2);
+            }
           }
         }
       }
@@ -1393,6 +1457,15 @@ megaFusedAttn19Fp16Grp32Kernel(
         constexpr float gain = OUT_MODE == 3 ? 8.0f : OUT_MODE == 4 ? 32.0f : 1.0f;
         float inv = (live && rSum > 0.0f) ? gain * fast_rcp(rSum) : 0.0f;
         __half2 invH = __float2half2_rn(inv);
+        if constexpr (V16) {
+          if (r < S) {
+            half* out = static_cast<half*>(O_out) + (size_t)(b*S+r)*C_DIM + h*DV + q4*2;
+            #pragma unroll
+            for(int j=0; j<DV/8; j++)
+              *reinterpret_cast<half2*>(out + j*8) = __hmul2(*reinterpret_cast<half2*>(&oAccH[j][halfIdx]),invH);
+          }
+          return;
+        }
         __half2 h0 = __hmul2(*reinterpret_cast<__half2*>(&oAccH[0][halfIdx]), invH);
         __half2 h1 = __hmul2(*reinterpret_cast<__half2*>(&oAccH[1][halfIdx]), invH);
         __half2 h2 = __hmul2(*reinterpret_cast<__half2*>(&oAccH[2][halfIdx]), invH);

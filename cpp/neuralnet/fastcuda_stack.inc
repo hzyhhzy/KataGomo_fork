@@ -289,6 +289,26 @@ const StackKernel* findStack(int channels, int ffn) {
 }
 } // namespace
 
+// Native V16 attention. Q and K already carry the RoPE transform.
+// Keep the projections, values, attention result and residual in FP16.
+void evaluateV16(
+  const void* q, const void* k, const void* v, const void* mask, void* out,
+  int batch, int qHeads, int kvHeads, int qStride, int kStride, int vStride, cudaStream_t stream
+) {
+  const NativeQkv input{
+    static_cast<const half*>(q), static_cast<const half*>(k), static_cast<const half*>(v),
+    static_cast<const half*>(mask), qHeads / kvHeads, qStride, kStride, vStride};
+  const dim3 grid(1,qHeads,batch);
+  constexpr int warps = 12;
+  auto launch = [&](auto kernel) {
+    kernel<<<grid,warps*32,0,stream>>>(input,nullptr,nullptr,out,nullptr,0);
+  };
+  if(mask)
+    launch(megaFusedAttn19Fp16Grp32Kernel<true,1,warps,2,96,0,1,0,true,true>);
+  else
+    launch(megaFusedAttn19Fp16Grp32Kernel<false,1,warps,2,96,0,1,0,true,true>);
+}
+
 int stackFfnWidth(int channels, int ffn) {
   const auto* k = findStack(channels,ffn);
   return k ? k->ffn : 0;

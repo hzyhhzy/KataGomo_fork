@@ -547,6 +547,13 @@ struct CudaHandles {
   fc::Profile fastProfile = fc::Profile::Native;
   bool hasFastStack = false;
   bool hasGQA = false;
+  bool allowV16 = false;
+  bool hasV16 = false;
+
+  bool supportsV16(int qDim, int vDim) const {
+    return allowV16 && mmaAttentionEnabled && qDim == 32 && vDim == 16;
+  }
+  bool useTokenPlans() const { return hasFastStack || hasGQA || hasV16; }
 #endif
   // All kernels, library calls, and inference-time transfers for this handle are issued on this
   // stream, so that multiple NN server threads on one GPU can overlap. The constructor body
@@ -1540,7 +1547,7 @@ struct ConvLayer {
       }
       else {
 #ifdef KATAGO_FASTCUDA
-        if((cudaHandles->hasFastStack || cudaHandles->hasGQA) &&
+        if(cudaHandles->useTokenPlans() &&
            cudaHandles->tokenGemms.apply(tokenPlan,tokens,matmulWeightBuf.buf,inputBuf,outputBuf,accumulate,cudaHandles->stream))
           return;
 #endif
@@ -2337,7 +2344,7 @@ struct MatMulLayer {
       //keep the FP16-compute path: correct, just less accurate and slower.
       testAssert(rowSumSqOut == nullptr);
 #ifdef KATAGO_FASTCUDA
-      if((cudaHandles->hasFastStack || cudaHandles->hasGQA) &&
+      if(cudaHandles->useTokenPlans() &&
          cudaHandles->tokenGemms.apply(tokenPlan,batchSize,matBuf.buf,inputBuf,outputBuf,accumulate,cudaHandles->stream))
         return;
 #endif
@@ -2413,7 +2420,7 @@ static void applySharedInputStridedMatMuls(
   int count
 ) {
 #ifdef KATAGO_FASTCUDA
-  if(usingFP16 && outputLd == outChannels && (cudaHandles->hasFastStack || cudaHandles->hasGQA) &&
+  if(usingFP16 && outputLd == outChannels && cudaHandles->useTokenPlans() &&
      cudaHandles->tokenGemms.applyPacked(inChannels,outChannels,batchSize,count,packedWeights,inputBuf,
                                          outputBuf,outputStrideElts,cudaHandles->stream))
     return;
@@ -3218,6 +3225,21 @@ struct TransformerAttentionBlock {
   OwnedDeviceBuf ropeEpilogueSin;
   int ropeEpilogueHeadStride;
 
+#ifdef KATAGO_GPU_CUDA
+  // A combined buffer is safe only if the attention kernel honors all
+  // three token strides, including the shorter V stride in a GQA model.
+  static bool supportsMma(CudaHandles* handles, const TransformerAttentionDesc* desc) {
+#ifdef KATAGO_FASTCUDA
+    if(handles->supportsV16(desc->qHeadDim,desc->vHeadDim))
+      return true;
+#else
+    (void)handles;
+#endif
+    return customCudaFlashAttentionMmaSupportsShape(
+      desc->numHeads,desc->numKVHeads,desc->qHeadDim,desc->vHeadDim);
+  }
+#endif
+
   static bool shouldCombineQKV(CudaHandles* cudaHandles, const TransformerAttentionDesc* desc, bool useFP16) {
 #if defined(DEBUG_INTERMEDIATE_VALUES)
     // The intermediate-value debug prints assume packed per-tensor layouts, so keep them
@@ -3231,7 +3253,7 @@ struct TransformerAttentionBlock {
       cudaHandles->combineQKV &&
       desc->qProj.inChannels == desc->kProj.inChannels &&
       desc->qProj.inChannels == desc->vProj.inChannels &&
-      customCudaFlashAttentionMmaSupportsShape(desc->numHeads, desc->numKVHeads, desc->qHeadDim, desc->vHeadDim);
+      supportsMma(cudaHandles, desc);
 #else
     // ROCm: one combined GEMM is at least as fast as the three strided-batched projections (0-3%
     // faster end to end on gfx942 with hipBLAS, more with the CK GEMM kernels on RDNA2). Only
@@ -3319,6 +3341,8 @@ struct TransformerAttentionBlock {
 #ifdef KATAGO_FASTCUDA
     if(numHeads != numKVHeads)
       cudaHandles->hasGQA = true;
+    if(useFP16 && cudaHandles->supportsV16(qHeadDim,vHeadDim))
+      cudaHandles->hasV16 = true;
     if(useFP16 && (useCombinedQKV || sameQKVShapes)) {
       const int n = desc->qProj.outChannels + (useCombinedQKV ? desc->kProj.outChannels + desc->vProj.outChannels : 0);
       cudaHandles->tokenGemms.prepare(inChannels,n);
@@ -3343,7 +3367,7 @@ struct TransformerAttentionBlock {
 #ifdef KATAGO_GPU_CUDA
       const bool kernelHandlesShape =
         useFP16 && cudaHandles->mmaAttentionEnabled &&
-        customCudaFlashAttentionMmaSupportsShape(numHeads, numKVHeads, qHeadDim, vHeadDim);
+        supportsMma(cudaHandles, desc);
       const bool libraryMayHandleShape =
         KATAGO_CUDA_HAS_SDPA && useFP16 && !cudaHandles->cudaDisableGraphSDPA && !kernelHandlesShape;
       if(libraryMayHandleShape)
@@ -3774,7 +3798,7 @@ struct TransformerAttentionBlock {
 #ifdef KATAGO_GPU_CUDA
     // Step 4: Scaled dot-product attention.
     // Preference order: our tensor-core mma flash kernel (compute capability 7.5+, FP16, head dims
-    // 32/64), then cudnn SDPA (FP16 + cudnn >= 8.9.3 + supported GPU), then a scalar online-softmax kernel.
+    // 32/64 or FastCUDA QK32/V16), then cudnn SDPA (FP16 + cudnn >= 8.9.3 + supported GPU), then a scalar online-softmax kernel.
     // All paths consume Q/K/V in BSHD layout and produce attnOut in the same layout as expected by outProj:
     //   attnOut: [numHeads*vHeadDim, seqLen*batchSize] col-major = [batchSize*seqLen, numHeads*vHeadDim] row-major.
 
@@ -3784,10 +3808,21 @@ struct TransformerAttentionBlock {
     // The mma kernel consumes the raw per-position mask directly, so unlike cudnn SDPA the
     // masked path needs no materialized [B,S,S] attention bias at all.
     if(usingFP16 && cudaHandles->mmaAttentionEnabled) {
-      usedSDPA = customCudaFlashAttentionMma(
-        (const half*)qPtr, (const half*)kPtr, (const half*)vPtr, (const half*)maskBuf, (half*)attnOutBuf.buf,
-        batchSize, seqLen, numHeads, numKVHeads, qHeadDim, vHeadDim,
-        qStrideElts, kvStrideElts, cudaHandles->mmaAttentionFP16Accum, cudaHandles->stream);
+#ifdef KATAGO_FASTCUDA
+      if(cudaHandles->supportsV16(qHeadDim,vHeadDim)) {
+        // Separate projections have different K and V token strides.
+        fc::evaluateV16(qPtr,kPtr,vPtr,maskBuf,attnOutBuf.buf,batchSize,numHeads,numKVHeads,
+                        qStrideElts,kvStrideElts,useCombinedQKV ? kvStrideElts : vTotalDim,cudaHandles->stream);
+        usedSDPA = true;
+      }
+      else
+#endif
+      {
+        usedSDPA = customCudaFlashAttentionMma(
+          (const half*)qPtr, (const half*)kPtr, (const half*)vPtr, (const half*)maskBuf, (half*)attnOutBuf.buf,
+          batchSize, seqLen, numHeads, numKVHeads, qHeadDim, vHeadDim,
+          qStrideElts, kvStrideElts, cudaHandles->mmaAttentionFP16Accum, cudaHandles->stream);
+      }
       if(usedSDPA) {
         CUDA_ERR(name.c_str(), cudaPeekAtLastError());
         if(!cudaHandles->loggedUsingMmaAttention) {
@@ -6158,8 +6193,10 @@ struct ComputeHandle {
     cudaHandles->logger = logger;
 #ifdef KATAGO_FASTCUDA
     cudaHandles->fastProfile = profile;
-    if(profile == fc::Profile::Generic && nnXLen == 19 && nnYLen == 19)
+    if(profile == fc::Profile::Generic && nnXLen == 19 && nnYLen == 19) {
       cudaHandles->tokenGemms.enable(maxBatchSize);
+      cudaHandles->allowV16 = maxBatchSize <= 65535;
+    }
 #endif
     cudaHandles->cudaDisableGraphSDPA = context->cudaDisableGraphSDPA;
     cudaHandles->use1x1MatmulMode = context->use1x1MatmulMode;
@@ -6225,7 +6262,9 @@ struct ComputeHandle {
     );
 #ifdef KATAGO_FASTCUDA
     if(logger && profile == fc::Profile::Generic && !cudaHandles->hasFastStack) {
-      if(cudaHandles->hasGQA && cudaHandles->tokenGemms.hasPlans())
+      if(cudaHandles->hasV16)
+        logger->write("FastCUDA generic: FP16 V16 attention for 19x19, Q/K head dimension 32");
+      else if(cudaHandles->hasGQA && cudaHandles->tokenGemms.hasPlans())
         logger->write("FastCUDA generic: CUDA attention with fixed FP16 projection plans for GQA");
       else
         logger->write("FastCUDA generic: using native CUDA for this layout or board size");
