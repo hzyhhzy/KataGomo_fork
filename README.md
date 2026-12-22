@@ -1,6 +1,6 @@
 # KataGo
 
-[FastCUDA · 围棋 TF3 三卡实测与配置](docs/fastcuda-20261221/README.md) · 2026-12-21
+[FastCUDA · 围棋 Transformer 多尺寸配置、精度与三卡实测](docs/fastcuda-models/README.md) · [上一轮 b11 调优](docs/fastcuda-20261221/README.md)
 
 - [KataGo](#katago)
   - [Overview](#overview)

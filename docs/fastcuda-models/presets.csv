@@ -1,0 +1,45 @@
+base_preset,version,trunk_width,heads,kv_heads,ffn_hidden,block_count,test,coverage
+b5c48h3tfr,17,48,3,3,128,10,,non-SwiGLU unsupported by native CUDA
+b7c96h3tfrs,17,96,3,3,256,14,fixed,generic
+b7c96h6kv3qk32v16tflrs,17,96,6,3,256,14,gqa,generic
+b8c96h3tfrs,17,96,3,3,256,16,c96plain,generic
+b5c192h3nbttfrs,17,192,3,3,256,5,tiny,generic
+b4c256h4nbttflrs,17,256,4,4,384,4,small,generic
+b14c192h6tfrs,17,192,6,6,512,28,plain,generic
+b14c192h6tflrs,17,192,6,6,512,28,lrope192,generic
+b5c384h6nbttflrs,17,384,6,6,512,5,c384b5,generic
+b6c384h6nbttflrs,17,384,6,6,512,6,med,generic
+b7c384h6nbttflrs,17,384,6,6,512,7,c384b7,generic
+b6c384h6nbttflrs-qkn-ireg16,17,384,6,6,512,6,,inline registers not exportable
+b16c256h8tfrs,17,256,8,8,768,32,legacy256,generic
+b22c192h6tfrs,17,192,6,6,512,44,legacy192,generic
+b10c384h6nbttflrs,17,384,6,6,512,10,tf2-b10c384,dedicated and generic
+b21c384h12tfrs,17,384,12,12,1024,42,legacy384,generic
+b21c384h12tflrs,17,384,12,12,1024,42,plain384,generic
+b9c768h12nbttflrs,17,768,12,12,1024,9,c768b9,generic
+b9c768h12nbttflrs-ireg16,17,768,12,12,1024,9,,inline registers not exportable
+b15c512h8nbttflrs,17,512,8,8,768,15,mid512,generic
+b10c512h8nbt3tflrs,17,512,8,8,768,10,tf3-b10c512,dedicated and generic
+b14c512h8nbttflrs,17,512,8,8,768,14,legacy512,generic
+b14c512h8nbttflrs-ireg16,17,512,8,8,768,14,,inline registers not exportable
+b14c512h8nbttflrs-qkn-ireg16,17,512,8,8,768,14,,inline registers not exportable
+b8c768h12nbttflrs-qkn-ireg16,17,768,12,12,1024,8,,inline registers not exportable
+b30c512h16tflrs,17,512,16,16,1536,60,plain512,generic
+b45c384h12tflrs,17,384,12,12,1024,90,deep,generic
+b11c768h12nbt3tflrs,17,768,12,12,1152,11,tf3-b11c768,dedicated and generic
+b14c768h12nbt3tflrs,17,768,12,12,1152,14,c768b14,generic
+b13c1024h16nbttflrs,17,1024,16,16,1536,13,wide,generic
+b15c1024h16nbt3tflrs,17,1024,16,16,1536,15,c1024b15,generic
+b2b10c96h3tfrs,17,96,3,3,256,22,c96mix,generic
+b2b13c192h6tfrs,17,192,6,6,512,28,mix,generic
+b9c96h3tgabs,17,96,3,3,256,18,,GAB/TAB not exportable
+b10c192h6tgabs,17,192,6,6,512,20,,GAB/TAB not exportable
+b5c384h6nbttfgabs,17,384,6,6,512,5,,GAB/TAB not exportable
+b5c384h6nbttftabs,17,384,6,6,512,5,,GAB/TAB not exportable
+b5c384h6nbttfrtabs,17,384,6,6,512,5,,GAB/TAB not exportable
+b5c384h6nbttflrtabcheaps,17,384,6,6,512,5,,GAB/TAB not exportable
+b5c384h6nbttflrtab2cheaps,17,384,6,6,512,5,,GAB/TAB not exportable
+b2b5c384h6nbttflrs,17,384,6,6,512,7,mixnb,generic
+b4b4c384h6nbttflrs,17,384,6,6,512,8,mix44,generic
+b6c384h6nbttflrs-dwc,17,384,6,6,512,6,,FFN depthwise convolution not exportable
+b6c384h6nbttflrs-qkn,17,384,6,6,512,6,,QK norm not exportable

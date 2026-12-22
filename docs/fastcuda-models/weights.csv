@@ -1,0 +1,15 @@
+label,tested_on_rtx,filename,sha256,source
+tf2-b10c384,5090/4070/3080,kata1-tf2-b10c384-s2941M-d5872M.bin.gz,8015d49bdf45854c94e5f9e22b2b70e8738d3e56a6edca730e5b82509998a5b5,https://media.katagotraining.org/uploaded/networks/models/kata1/kata1-tf2-b10c384-s2941M-d5872M.bin.gz
+tf3-b10c512,5090/4070/3080,kata1-tf3-b10c512-s3203M-d5937M.bin.gz,c04db4a503721d948bb720324f3cbdac6088cc9eb243632f020e4b6846f58995,https://media.katagotraining.org/uploaded/networks/models/kata1/kata1-tf3-b10c512-s3203M-d5937M.bin.gz
+tf3-b11c768,5090/4070/3080,kata1-tf3-b11c768-s12802M-d6703M.bin.gz,66e647ecf7d62e3c87bc24e4519f04d77199298eb87970b08ee15485b6ceacba,https://media.katagotraining.org/uploaded/networks/models/kata1/kata1-tf3-b11c768-s12802M-d6703M.bin.gz
+s11001M,5090/4070/3080,kata1-tf3-b11c768-s11001M-d5973M.bin.gz,1881600caab9e9d85a3dd6a019e9b8e7d2c237b5f984e13ed49a8645be3077c6,https://media.katagotraining.org/uploaded/networks/models/kata1/kata1-tf3-b11c768-s11001M-d5973M.bin.gz
+s11003M-7gres,5090/4070/3080,kata1-tf3-b11c768-s11003M-d5973M-7gres.bin.gz,93bdb63a3bfae4a70db0cb5265287495ecfc10b1ba1cc6814feeba1cdf055871,https://media.katagotraining.org/uploaded/networks/models/kata1/kata1-tf3-b11c768-s11003M-d5973M-7gres.bin.gz
+s12002M,5090/4070/3080,kata1-tf3-b11c768-s12002M-d6304M.bin.gz,4a6312e80faadee7b7dd28689a2e87a1efb4640c10132f16290da7a17b4c6d9e,https://media.katagotraining.org/uploaded/networks/models/kata1/kata1-tf3-b11c768-s12002M-d6304M.bin.gz
+s12652M,5090/4070/3080,kata1-tf3-b11c768-s12652M-d6659M.bin.gz,cd572caa3b23b68dc3c13ca516642855e600e8c43679b30c3a791db6e31be6a5,https://media.katagotraining.org/uploaded/networks/models/kata1/kata1-tf3-b11c768-s12652M-d6659M.bin.gz
+s11341M,5090,kata1-tf3-b11c768-s11341M-d6089M.bin.gz,0c42772d6dd4a2f720d2500baeef2dcddd95d440fb6815f4852ea76ca6f29cb5,https://media.katagotraining.org/uploaded/networks/models/kata1/kata1-tf3-b11c768-s11341M-d6089M.bin.gz
+s11750M,5090,kata1-tf3-b11c768-s11750M-d6216M.bin.gz,5266903ce3156f208562d6d3495869f2becb4c36fc9bf587faee77e4c642378b,https://media.katagotraining.org/uploaded/networks/models/kata1/kata1-tf3-b11c768-s11750M-d6216M.bin.gz
+s12252M,5090,kata1-tf3-b11c768-s12252M-d6398M.bin.gz,ad279eb0e6aa4ddf52cf24b27241d220043b31f38064b3fc3a43d5a524e6b03d,https://media.katagotraining.org/uploaded/networks/models/kata1/kata1-tf3-b11c768-s12252M-d6398M.bin.gz
+s12502M,5090,kata1-tf3-b11c768-s12502M-d6619M.bin.gz,cfe9842343f43ca2317301c7f53262fbae8f5309bc909576c45d1321a12b7c33,https://media.katagotraining.org/uploaded/networks/models/kata1/kata1-tf3-b11c768-s12502M-d6619M.bin.gz
+b7c96,5090/4070/3080,b7c96h3tfrs-test5-cnorm.bin.gz,e0c11d1d2532af0b89792605e4d9edcca15bf6a0589bf28b967e6358277941b8,cpp/tests/models/b7c96h3tfrs-test5-cnorm.bin.gz
+b4c256,5090/4070/3080,b4c256h4nbttflrs-fson-silu-rsnh.bin.gz,d10c966976a31fa7cba6dd625799a12886af06b0503a2a2a98a37f74e5cbcf6e,cpp/tests/models/b4c256h4nbttflrs-fson-silu-rsnh.bin.gz
+b7c96 GQA,5090/4070/3080,b7c96h6kv3qk32v16tflrs-fson-bnh.bin.gz,3e56eedcda8f997dcdc0d18324fa8390ea10e3dd687cbf5d0d4ed66674d3f74f,cpp/tests/models/b7c96h6kv3qk32v16tflrs-fson-bnh.bin.gz
