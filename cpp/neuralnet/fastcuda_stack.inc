@@ -160,7 +160,7 @@ void groupFfn(const StackPlan& p, const DeviceInnerLayer& l, half* x, StackScrat
   using T = Tile<128,64,32>;
   auto up = [&](auto kernel) {
     kernel<<<T::grid<F>(b.rows),T::threads,0,s>>>(
-      b.quant,b.rowScale,l.w_ug,l.s_ug,reinterpret_cast<int8_t*>(b.qkv),b.groupScale,b.rows,b.padded);
+      b.quant,b.rowScale,l.w_ug,l.s_ug,reinterpret_cast<int8_t*>(b.qkv),b.groupScale,b.rows,b.padded,C);
   };
   if((p.sm == 89 && C != 192) || (p.sm >= 120 && C >= 256))
     up(dualFfnWmGrp64Int8Kernel<C,F,128,T::wm,2,3,true>);
@@ -269,9 +269,85 @@ void runStack(const Stack& stack, int batch, half* trunk, bool masked, StackScra
   }
 }
 
-// The same table drives detection and launch. List smaller FFNs first so
-// pruned models use the closest kernel. Beyond the tested 320/512 padding
-// ratio, fall back to CUDA instead of doing extra work on empty columns.
+// A table miss need not cost an entire native attention and FFN pair.
+// Keep the original C stride (a whole number of heads), and round only
+// the FFN hidden dimension up to a tile, with zero weights on both sides.
+int variableFfnWidth(int c, int f) {
+  if(c < 96 || c > 1024 || c % 32 != 0 || f < 128 || f > 8192)
+    return 0;
+  return ((f + 63) / 64) * 64;
+}
+
+template<int Limit, bool Rotate = true>
+__global__ void __launch_bounds__(256,4)
+variableRms(const half* input, const half* gamma, int8_t* output, float* scales,
+            int rows, int channels, float eps) {
+  const int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+  rmsnorm8BitRow<Limit,false,32,Rotate,true>(
+    input + (size_t)row*channels,gamma,output,scales,row,rows,eps,channels);
+}
+
+template<int BN>
+void variableOut(const DeviceInnerLayer& l, const StackPlan& p, half* x, StackScratch& b, cudaStream_t s) {
+  using T = Tile<128,BN,32>;
+  const dim3 grid((b.rows+127)/128,p.channels/BN);
+  gemmOutGrp32Kernel<0,0,128,BN,T::wm,T::wn,2,2,1,true><<<grid,T::threads,0,s>>>(
+    b.quant,b.groupScale,l.w_out,l.s_out,x,b.rows,b.padded,p.channels);
+}
+
+template<int BN>
+void variableDown(const DeviceInnerLayer& l, const StackPlan& p, half* x, StackScratch& b, cudaStream_t s) {
+  using T = Tile<128,BN,32>;
+  const dim3 grid((b.rows+127)/128,p.channels/BN);
+  gemmDnGrp64Kernel<0,0,128,BN,T::wm,T::wn,2,2,1,true><<<grid,T::threads,0,s>>>(
+    reinterpret_cast<int8_t*>(b.qkv),b.groupScale,l.w_down,l.s_down,x,b.rows,b.padded,p.ffn);
+}
+
+void runVariable(const Stack& stack, int batch, half* x, bool masked, StackScratch& b, cudaStream_t s) {
+  const auto& p = stack.plan;
+  // Runs inside a single native block list. The grid always covers
+  // whole 32-column heads, while the hidden projection uses 64 columns.
+  const int c = p.channels;
+  const int tiles = (b.rows+127)/128;
+  auto norm = [&](const half* gamma, float eps) {
+    auto launch = [&](auto kernel) {
+      kernel<<<b.padded/8,256,0,s>>>(x,gamma,b.quant,b.rowScale,b.rows,c,eps);
+    };
+    if(!p.usesHadamard()) launch(variableRms<256,false>);
+    else if(c <= 256) launch(variableRms<256>);
+    else if(c <= 384) launch(variableRms<384>);
+    else if(c <= 512) launch(variableRms<512>);
+    else if(c <= 768) launch(variableRms<768>);
+    else launch(variableRms<1024>);
+  };
+  for(const auto& l : stack.weights.blocks[0].inner) {
+    norm(l.norm1_gamma,l.norm1_eps);
+    auto qkvLaunch = [&](auto kernel) {
+      kernel<<<dim3(tiles,c/32),384,0,s>>>(
+        b.quant,b.rowScale,l.w_qkv,l.s_qkv,b.qkv,b.rows,l.rope_cos_sin,c);
+    };
+    if(c % 128)
+      qkvLaunch(fusedInt8GemmTileKernel<0,0,false,128,96,4,3,true,2,3,true,false,false,true>);
+    else
+      qkvLaunch(fusedInt8GemmTileKernel<0,0,false,128,96,4,3,true,2,3,true,false,false,false>);
+    attention<2>(p,masked,batch,l,b,s);
+    if(c % 64)
+      variableOut<32>(l,p,x,b,s);
+    else
+      variableOut<64>(l,p,x,b,s);
+    norm(l.norm2_gamma,l.norm2_eps);
+    dualFfnWmGrp64Int8Kernel<0,0,128,4,2,2,true><<<dim3(tiles,p.ffn/64),256,0,s>>>(
+      b.quant,b.rowScale,l.w_ug,l.s_ug,reinterpret_cast<int8_t*>(b.qkv),b.groupScale,b.rows,b.padded,c);
+    if(c % 64)
+      variableDown<32>(l,p,x,b,s);
+    else
+      variableDown<64>(l,p,x,b,s);
+  }
+}
+
+// List smaller FFNs first so pruned models use the closest fixed tile.
+// If more than 3/8 of that tile would be empty, try the variable-width
+// implementation instead of doing the extra work.
 struct StackKernel {
   int channels;
   int ffn;
@@ -315,9 +391,13 @@ void evaluateV16(
     launch(megaFusedAttn19Fp16Grp32Kernel<false,1,warps,2,96,0,1,0,true,true>);
 }
 
+bool usesVariableStack(const Stack& stack) {
+  return stack.run == runVariable;
+}
+
 int stackFfnWidth(int channels, int ffn) {
   const auto* k = findStack(channels,ffn);
-  return k ? k->ffn : 0;
+  return k ? k->ffn : variableFfnWidth(channels,ffn);
 }
 
 bool supportsE4M3() {
@@ -334,9 +414,12 @@ std::shared_ptr<Stack> uploadStack(
   auto stack = std::make_shared<Stack>();
   stack->plan = plan;
   const auto* k = findStack(plan.channels,plan.ffn);
-  if(!k || k->ffn != plan.ffn)
+  if(k && k->ffn == plan.ffn)
+    stack->run = k->run;
+  else if(!plan.nested && plan.ffn > 0 && plan.ffn == variableFfnWidth(plan.channels,plan.ffn))
+    stack->run = runVariable;
+  else
     throw std::logic_error("Unexpected FastCUDA stack width");
-  stack->run = k->run;
   FC_CHECK_CUDA(cudaGetDevice(&stack->weights.gpuIdx));
   uploadBlocks(&stack->weights,blocks,plan.channels,plan.ffn,plan.policy,false,false,stream);
   // Set dynamic shared-memory attributes before graph capture.

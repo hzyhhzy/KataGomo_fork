@@ -243,7 +243,8 @@ std::shared_ptr<Stack> makeStack(
       " F=" + std::to_string(F) + " staticOut=" + std::to_string(plan.policy.staticOut) +
       " fp8Down=" + std::to_string(plan.policy.fp8Down) +
       (plan.policy.fitDown ? " (fitted)" : "") +
-      (plan.usesHadamard() ? " Hadamard=8" : ""));
+      (plan.usesHadamard() ? " Hadamard=8" : "") +
+      (usesVariableStack(*result) ? " variable width" : ""));
   entry = result;
   return result;
 }

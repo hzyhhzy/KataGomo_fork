@@ -87,6 +87,7 @@ struct StackPlan {
 
 bool supportsE4M3();
 int stackFfnWidth(int channels, int ffn);
+bool usesVariableStack(const Stack& stack);
 std::shared_ptr<Stack> uploadStack(
   const StackPlan& plan, const std::vector<HostOuterBlockDesc>& blocks, cudaStream_t stream);
 #endif

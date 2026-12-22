@@ -745,21 +745,26 @@ scaleBiasActFp16WarpKernel(
 
 // Each warp reads one residual row and produces a per-token INT8 row.
 // The fused epilogue supplies the same row from shared memory.
-template<int C_DIM, bool FP8 = false, int LANES = 32, bool Rotate = false>
+template<int C_DIM, bool FP8 = false, int LANES = 32, bool Rotate = false, bool Variable = false>
 __device__ __forceinline__ void rmsnorm8BitRow(
-  const half* src, const half* gamma, int8_t* Y, float* rowScale, int row, int M, float eps
+  const half* src, const half* gamma, int8_t* Y, float* rowScale, int row, int M, float eps, int channels = C_DIM
 ) {
   // Three 4-element vectors per lane at widths 96 and 192. A subgroup
   // can finish in padding while its neighbors still reduce valid rows.
-  static_assert(C_DIM % (4*LANES) == 0);
+  static_assert(C_DIM % (4*LANES) == 0 && !(Variable && FP8));
+  // For a runtime width, C_DIM bounds the registers in a warp. Zero
+  // invalid lanes instead of dropping out of a butterfly or reduction.
   constexpr int VECS = C_DIM / (4*LANES);
   const unsigned group = (0xffffffffu >> (32-LANES)) << (threadIdx.x & (32-LANES));
   const int lane = threadIdx.x % LANES;
-  int8_t* dst = Y + (size_t)row * C_DIM;
+  int8_t* dst = Y + (size_t)row * channels;
   if (row >= M) {
     #pragma unroll
-    for (int v = 0; v < VECS; v++)
-      *reinterpret_cast<uint32_t*>(dst + (v * LANES + lane) * 4) = 0u;
+    for (int v = 0; v < VECS; v++) {
+      const int col = (v * LANES + lane) * 4;
+      if (!Variable || col < channels)
+        *reinterpret_cast<uint32_t*>(dst + col) = 0u;
+    }
     if (!FP8 && lane == 0) rowScale[row] = 0.0f;
     return;
   }
@@ -769,7 +774,8 @@ __device__ __forceinline__ void rmsnorm8BitRow(
   float mx = 0.0f;
   #pragma unroll
   for (int v = 0; v < VECS; v++) {
-    uint2 raw  = *reinterpret_cast<const uint2*>(src   + (v * LANES + lane) * 4);
+    const int col = (v * LANES + lane) * 4;
+    uint2 raw = (!Variable || col < channels) ? *reinterpret_cast<const uint2*>(src + col) : make_uint2(0,0);
     float2 a  = __half22float2(*reinterpret_cast<const half2*>(&raw.x));
     float2 b  = __half22float2(*reinterpret_cast<const half2*>(&raw.y));
     if constexpr (FP8) {
@@ -777,7 +783,7 @@ __device__ __forceinline__ void rmsnorm8BitRow(
       vals[v][0] = a.x; vals[v][1] = a.y; vals[v][2] = b.x; vals[v][3] = b.y;
       continue;
     }
-    uint2 graw = __ldg(reinterpret_cast<const uint2*>(gamma + (v * LANES + lane) * 4));
+    uint2 graw = (!Variable || col < channels) ? __ldg(reinterpret_cast<const uint2*>(gamma + col)) : make_uint2(0,0);
     float2 ga = __half22float2(*reinterpret_cast<const half2*>(&graw.x));
     float2 gb = __half22float2(*reinterpret_cast<const half2*>(&graw.y));
     ss = fmaf(a.x, a.x, fmaf(a.y, a.y, fmaf(b.x, b.x, fmaf(b.y, b.y, ss))));
@@ -806,7 +812,7 @@ __device__ __forceinline__ void rmsnorm8BitRow(
   }
   if constexpr (FP8) {
     // Gamma has already been folded into both FFN matrices.
-    const float scale = 16.0f * rsqrtf(ss * (1.0f / (float)C_DIM) + eps);
+    const float scale = 16.0f * rsqrtf(ss * (1.0f / (float)channels) + eps);
     #pragma unroll
     for (int v = 0; v < VECS; v++) {
       uint32_t lo = float2_to_fp8x2(vals[v][0] * scale, vals[v][1] * scale);
@@ -818,7 +824,7 @@ __device__ __forceinline__ void rmsnorm8BitRow(
   if constexpr (LANES == 32)
     mx = __uint_as_float(__reduce_max_sync(group, __float_as_uint(mx)));
 
-  float rstd = rsqrtf(ss * (1.0f / (float)C_DIM) + eps);
+  float rstd = rsqrtf(ss * (1.0f / (float)channels) + eps);
   float mxC = fmaxf(mx * rstd, 1e-12f);
   float sc = mxC * (1.0f / 127.0f);
   float inv_s = (127.0f * fast_rcp(mxC)) * rstd;
@@ -826,8 +832,10 @@ __device__ __forceinline__ void rmsnorm8BitRow(
 
   #pragma unroll
   for (int v = 0; v < VECS; v++) {
-    *reinterpret_cast<uint32_t*>(dst + (v * LANES + lane) * 4) =
-      packNormalizedS8x4(vals[v][0]*inv_s, vals[v][1]*inv_s, vals[v][2]*inv_s, vals[v][3]*inv_s);
+    const int col = (v * LANES + lane) * 4;
+    if (!Variable || col < channels)
+      *reinterpret_cast<uint32_t*>(dst + col) =
+        packNormalizedS8x4(vals[v][0]*inv_s, vals[v][1]*inv_s, vals[v][2]*inv_s, vals[v][3]*inv_s);
   }
 }
 
@@ -2031,9 +2039,10 @@ __device__ __forceinline__ void mma_gemm_16832(half d[4], const uint32_t a[4], c
 
 // Handle a final 32-channel half tile (e.g. C=96) without extending the
 // tensor stride, padding weights, or computing an extra attention head.
-template<int K, int Rows, int Threads>
-__device__ __forceinline__ void loadPartialK64(int8_t* smem, const int8_t* src, int kOff) {
-  static_assert(K % 64 == 32);
+// Also used for widths chosen at runtime. K is a multiple of 32, so
+// every participating lane still has a complete 16-byte vector to copy.
+template<int Rows, int Threads>
+__device__ __forceinline__ void loadPartialK64(int8_t* smem, const int8_t* src, int kOff, int K) {
   #pragma unroll
   for(int i = threadIdx.x; i < Rows*4; i += Threads) {
     const int row = i >> 2;
@@ -2047,7 +2056,10 @@ __device__ __forceinline__ void loadPartialK64(int8_t* smem, const int8_t* src, 
   }
 }
 
-template<int K_DIM, int N_DIM, bool ADD_RES, int BM, int BN, int WM_W, int WN_W, bool SWIZZLE, int MB, int STAGES, bool DIRECT_EP, bool PREF_AB, bool FP8, bool ROTATE = false>
+// A zero template width selects the variable-size stack. The input
+// stride is supplied at launch, and an integral grid of output tiles
+// determines the output stride. Fixed shapes still unroll at compile time.
+template<int FixedK, int FixedN, bool ADD_RES, int BM, int BN, int WM_W, int WN_W, bool SWIZZLE, int MB, int STAGES, bool DIRECT_EP, bool PREF_AB, bool FP8, bool ROTATE = false>
 __global__ void __launch_bounds__(WM_W * WN_W * 32, MB)
 fusedInt8GemmTileKernel(
   const int8_t* __restrict__ A,
@@ -2055,8 +2067,10 @@ fusedInt8GemmTileKernel(
   const int8_t* __restrict__ W,
   const float*  __restrict__ sW,
   half* __restrict__ D,
-  int M, const half2* __restrict__ rope = nullptr
+  int M, const half2* __restrict__ rope = nullptr, int runtimeK = 0
 ) {
+  const int K_DIM = FixedK ? FixedK : runtimeK;
+  const int N_DIM = FixedN ? FixedN : int(gridDim.y) * BN;
   constexpr int NTH = WM_W * WN_W * 32;
   constexpr int WM = BM / WM_W;
   constexpr int WN = BN / WN_W;
@@ -2081,14 +2095,14 @@ fusedInt8GemmTileKernel(
   int mTile, nTile;
   if constexpr (FP8) {
     // Consecutive CTAs share an activation tile across the 384 output channels.
-    constexpr int numN = N_DIM / BN;
+    const int numN = N_DIM / BN;
     const int linear = blockIdx.y * gridDim.x + blockIdx.x;
     mTile = linear / numN;
     nTile = linear % numN;
   } else if constexpr (SWIZZLE) {
     constexpr int GROUP_M = 8;
     const int numM = gridDim.x;
-    constexpr int numN = N_DIM / BN;
+    const int numN = N_DIM / BN;
     const int lin = blockIdx.y * numM + blockIdx.x;
     const int grpSz = GROUP_M * numN;
     const int grpId = lin / grpSz;
@@ -2110,9 +2124,9 @@ fusedInt8GemmTileKernel(
   constexpr int W_FULL = W_VEC / NTH, W_REM = W_VEC % NTH;
   auto load_stage = [&](int stage, int kStage) {
     const int kOff = kStage * 64;
-    if constexpr (K_DIM % 64 != 0) {
-      loadPartialK64<K_DIM,BM,NTH>(smem.main.a[stage],A + (size_t)mBase*K_DIM,kOff);
-      loadPartialK64<K_DIM,BN,NTH>(smem.main.w[stage],W + (size_t)nBase*K_DIM,kOff);
+    if constexpr (FixedK == 0 || FixedK % 64 != 0) {
+      loadPartialK64<BM,NTH>(smem.main.a[stage],A + (size_t)mBase*K_DIM,kOff,K_DIM);
+      loadPartialK64<BN,NTH>(smem.main.w[stage],W + (size_t)nBase*K_DIM,kOff,K_DIM);
     } else if constexpr (A_VEC == 512 && W_VEC == 512 && NTH == 256) {
       #pragma unroll
       for (int i = 0; i < 2; i++) {
@@ -2250,7 +2264,7 @@ fusedInt8GemmTileKernel(
     }
   };
 
-  constexpr int K_STAGES = (K_DIM + 63) / 64;
+  const int K_STAGES = (K_DIM + 63) / 64;
   if constexpr (STAGES == 3) {
     load_stage(0, 0);
     load_stage(1, 1);
@@ -2283,7 +2297,7 @@ fusedInt8GemmTileKernel(
   // than to reload and rotate every key in each attention split.
   auto rotate = [&](uint4 v, int r, int c) {
     if constexpr (ROTATE) {
-      static_assert(!ADD_RES && N_DIM == 3*K_DIM && DIRECT_EP && !FP8);
+      static_assert(!ADD_RES && FixedN == 3*FixedK && DIRECT_EP && !FP8);
       if (c < 2*K_DIM) {
         const int head = (c < K_DIM ? c + K_DIM : c - K_DIM) >> 5;
         const uint4 cs = __ldg(reinterpret_cast<const uint4*>(rope + (head * 361 + r % 361) * 16 + q4 * 4));
@@ -2301,7 +2315,7 @@ fusedInt8GemmTileKernel(
   };
 
   auto address = [&](int row, int col) {
-    if constexpr (!ADD_RES && N_DIM == 3 * K_DIM) {
+    if constexpr (!ADD_RES && FixedN == 3 * FixedK) {
       // Give each attention CTA a contiguous [M, 32] head.
       return D + (size_t)(col & ~31) * M + row * 32 + (col & 31);
     } else {
@@ -2449,7 +2463,7 @@ fusedInt8GemmTileKernel(
 // FUSED DUAL-FFN INT8 (384 -> 1152x2) + SwiGLU -> Direct Group-64 / Group-128 INT8
 // ============================================================================
 
-template<int C_DIM, int FFN_DIM, int BM, int WM_W, int MB, int STAGES, bool OVERLAP = false>
+template<int FixedK, int FixedN, int BM, int WM_W, int MB, int STAGES, bool OVERLAP = false>
 __global__ void __launch_bounds__(WM_W * 2 * 32, MB)
 dualFfnWmGrp64Int8Kernel(
   const int8_t* __restrict__ A,
@@ -2458,8 +2472,10 @@ dualFfnWmGrp64Int8Kernel(
   const float*  __restrict__ sW_ug,
   int8_t* __restrict__ P_i8,
   float*  __restrict__ sP_col,
-  int M, int Mp_alloc
+  int M, int Mp_alloc, int runtimeK = 0
 ) {
+  const int C_DIM = FixedK ? FixedK : runtimeK;
+  const int FFN_DIM = FixedN ? FixedN : int(gridDim.y) * 64;
   constexpr int NTH = WM_W * 2 * 32;
   constexpr int WM = BM / WM_W;
   constexpr int MR = WM / 16;
@@ -2489,10 +2505,10 @@ dualFfnWmGrp64Int8Kernel(
 
   auto ld = [&](int st, int ks) {
     const int kOff = ks * 64;
-    if constexpr (C_DIM % 64 != 0) {
-      loadPartialK64<C_DIM,BM,NTH>(smem.a[st],A + (size_t)mBase*C_DIM,kOff);
-      loadPartialK64<C_DIM,64,NTH>(smem.wu[st],W_up,kOff);
-      loadPartialK64<C_DIM,64,NTH>(smem.wg[st],W_gt,kOff);
+    if constexpr (FixedK == 0 || FixedK % 64 != 0) {
+      loadPartialK64<BM,NTH>(smem.a[st],A + (size_t)mBase*C_DIM,kOff,C_DIM);
+      loadPartialK64<64,NTH>(smem.wu[st],W_up,kOff,C_DIM);
+      loadPartialK64<64,NTH>(smem.wg[st],W_gt,kOff,C_DIM);
     } else if constexpr (A_VEC == 512 && W_VEC == 256 && NTH == 256) {
       int r0 = tid >> 2, c0 = tid & 3, sw0 = (r0 << 6) | ((c0 ^ bankXor64(r0)) << 4);
       int r1 = r0 + 64, sw1 = (r1 << 6) | ((c0 ^ bankXor64(r1)) << 4);
@@ -2593,7 +2609,7 @@ dualFfnWmGrp64Int8Kernel(
     }
   };
 
-  constexpr int KS = (C_DIM + 63) / 64;
+  const int KS = (C_DIM + 63) / 64;
   if constexpr (STAGES == 3) {
     ld(0, 0); ld(1, 1);
     #pragma unroll
@@ -3703,7 +3719,7 @@ dualFfnWm64OutKernel(
 // Group-32 INT8 OUT GEMM (+Residual), Group-64 & Group-128 INT8 DOWN GEMM (+Residual)
 // ============================================================================
 
-template<int K_DIM, int N_DIM, int BM, int BN, int WM_W, int WN_W, int STAGES, int MB = 2, int UNR = 4, bool OVERLAP = false>
+template<int FixedK, int FixedN, int BM, int BN, int WM_W, int WN_W, int STAGES, int MB = 2, int UNR = 4, bool OVERLAP = false>
 __global__ void __launch_bounds__(WM_W * WN_W * 32, MB)
 gemmOutGrp32Kernel(
   const int8_t* __restrict__ A,
@@ -3711,8 +3727,10 @@ gemmOutGrp32Kernel(
   const int8_t* __restrict__ W,
   const float*  __restrict__ sW,
   half* __restrict__ D,
-  int M, int Mp_alloc
+  int M, int Mp_alloc, int runtimeK = 0
 ) {
+  const int K_DIM = FixedK ? FixedK : runtimeK;
+  const int N_DIM = FixedN ? FixedN : int(gridDim.y) * BN;
   constexpr int NTH = WM_W * WN_W * 32;
   constexpr int WM = BM / WM_W, WN = BN / WN_W, MR = WM / 16, NT = WN / 8;
   constexpr int A_VEC = (BM * 64) / 16, W_VEC = (BN * 64) / 16;
@@ -3731,9 +3749,9 @@ gemmOutGrp32Kernel(
 
   auto ld = [&](int st, int ks) {
     const int kOff = ks * 64;
-    if constexpr (K_DIM % 64 != 0) {
-      loadPartialK64<K_DIM,BM,NTH>(smem.a[st],A + (size_t)mBase*K_DIM,kOff);
-      loadPartialK64<K_DIM,BN,NTH>(smem.w[st],W + (size_t)nBase*K_DIM,kOff);
+    if constexpr (FixedK == 0 || FixedK % 64 != 0) {
+      loadPartialK64<BM,NTH>(smem.a[st],A + (size_t)mBase*K_DIM,kOff,K_DIM);
+      loadPartialK64<BN,NTH>(smem.w[st],W + (size_t)nBase*K_DIM,kOff,K_DIM);
     } else if constexpr (A_VEC == 512 && NTH == 256 && W_VEC == 512) {
       #pragma unroll
       for (int i = 0; i < 2; i++) {
@@ -3802,7 +3820,7 @@ gemmOutGrp32Kernel(
       int r00 = mBase + wm * WM + gr, r01 = r00 + 8, r10 = r00 + 16, r11 = r00 + 24;
       #pragma unroll
       for (int kk = 0; kk < 2; kk++) {
-        if constexpr (K_DIM % 64 != 0) if (ks * 2 + kk >= K_DIM / 32) continue;
+        if constexpr (FixedK == 0 || FixedK % 64 != 0) if (ks * 2 + kk >= K_DIM / 32) continue;
         const float* sCol = sA_col + (size_t)(ks * 2 + kk) * Mp_alloc;
         float sa00 = (r00 < M) ? __ldg(sCol + r00) : 0.0f;
         float sa01 = (r01 < M) ? __ldg(sCol + r01) : 0.0f;
@@ -3848,7 +3866,7 @@ gemmOutGrp32Kernel(
     } else {
       #pragma unroll
       for (int kk = 0; kk < 2; kk++) {
-        if constexpr (K_DIM % 64 != 0) if (ks * 2 + kk >= K_DIM / 32) continue;
+        if constexpr (FixedK == 0 || FixedK % 64 != 0) if (ks * 2 + kk >= K_DIM / 32) continue;
         const float* sCol = sA_col + (size_t)(ks * 2 + kk) * Mp_alloc;
         uint32_t aF[MR][4];
         float sa0[MR], sa1[MR];
@@ -3884,7 +3902,7 @@ gemmOutGrp32Kernel(
     }
   };
 
-  constexpr int KS = (K_DIM + 63) / 64;
+  const int KS = (K_DIM + 63) / 64;
   if constexpr (STAGES == 3) {
     ld(0, 0); ld(1, 1);
     #pragma unroll UNR
@@ -4089,7 +4107,7 @@ gemmOutGrp32W16Kernel(
   }
 }
 
-template<int K_DIM, int N_DIM, int BM, int BN, int WM_W, int WN_W, int STAGES, int MB = 2, int UNR = 18, bool OVERLAP = false>
+template<int FixedK, int FixedN, int BM, int BN, int WM_W, int WN_W, int STAGES, int MB = 2, int UNR = 18, bool OVERLAP = false>
 __global__ void __launch_bounds__(WM_W * WN_W * 32, MB)
 gemmDnGrp64Kernel(
   const int8_t* __restrict__ A,
@@ -4097,8 +4115,10 @@ gemmDnGrp64Kernel(
   const int8_t* __restrict__ W,
   const float*  __restrict__ sW,
   half* __restrict__ D,
-  int M, int Mp_alloc
+  int M, int Mp_alloc, int runtimeK = 0
 ) {
+  const int K_DIM = FixedK ? FixedK : runtimeK;
+  const int N_DIM = FixedN ? FixedN : int(gridDim.y) * BN;
   constexpr int NTH = WM_W * WN_W * 32;
   constexpr int WM = BM / WM_W, WN = BN / WN_W, MR = WM / 16, NT = WN / 8;
   constexpr int A_VEC = (BM * 64) / 16, W_VEC = (BN * 64) / 16;
@@ -4252,7 +4272,7 @@ gemmDnGrp64Kernel(
     }
   };
 
-  constexpr int KS = K_DIM / 64;
+  const int KS = K_DIM / 64;
   if constexpr (STAGES == 3) {
     ld(0, 0); ld(1, 1);
     #pragma unroll UNR
