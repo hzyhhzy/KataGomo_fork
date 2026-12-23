@@ -6145,14 +6145,14 @@ __global__ void seedPseudoRandomKernel(
 }
 
 // ============================================================================
-// Process-Wide Autotune Mutex, Algorithm Caches & Shared Device Weights
+// cuBLASLt plans are specific to a CUDA device. Guard them with the
+// corresponding GoPlans mutex, sharing only integer choices across cards.
 // ============================================================================
 
-std::mutex g_fcGlobalMutex; // Guards autotuning, cuBLASLt heuristic, graph capture, and shared weight cache
-std::map<int, int> g_activeHandlesPerGpu;
-std::map<std::tuple<int, int, int, int, int, int>, cublasLtMatmulAlgo_t> g_denseAlgoCache;
-std::map<std::tuple<int, int, int, int, int>, cublasLtMatmulAlgo_t> g_blkAlgoCache;
-std::map<std::tuple<int, int, int, int>, int> g_chunkBCache; // (gpu, actualB, hasMask, fp16Outer_ms) -> chunkB
+struct LtPlans {
+  std::map<std::tuple<int, int, int, int, int, int, TuneMode>, cublasLtMatmulAlgo_t> dense;
+  std::map<std::tuple<int, int, int, int, int, TuneMode>, cublasLtMatmulAlgo_t> block;
+};
 
 inline int bucketBatchSize(int B) {
   if (B <= 1)  return 1;
@@ -6183,11 +6183,11 @@ struct DenseGemmPlan {
     return selectGemm(lt, desc, layA, &x, &y, algo, [&](auto valid) { return valid(layB, layC); });
   }
 
-  // Must be called with g_fcGlobalMutex held!
+  // Caller holds the device group planning mutex.
   void initLocked(int gpuIdx, cublasLtHandle_t lt, void* ws, size_t wsSize,
                   int M, int N, int K, float beta,
                   void* dummyA, void* dummyB, void* dummyC,
-                  cublasComputeType_t computeType = CUBLAS_COMPUTE_16F) {
+                  cublasComputeType_t computeType, TuneMode policy, const TimingCache& disk) {
     destroy();
     betaVal = beta;
     scaleFp16 = (computeType == CUBLAS_COMPUTE_16F);
@@ -6201,9 +6201,10 @@ struct DenseGemmPlan {
     FC_CHECK_LT(cublasLtMatrixLayoutCreate(&layC, CUDA_R_16F, N, M, N));
 
     const int bucketB = scaleFp16 ? bucketBatchSize(std::max(1, M / 361)) : 0;
-    auto cacheKey = std::make_tuple(gpuIdx, bucketB, N, K, (int)(beta > 0.5f), (int)computeType);
-    auto it = g_denseAlgoCache.find(cacheKey);
-    if (it != g_denseAlgoCache.end()) {
+    auto cacheKey = std::make_tuple(gpuIdx, bucketB, N, K, (int)(beta > 0.5f), (int)computeType, policy);
+    auto& cache = disk.group<LtPlans>().dense;
+    auto it = cache.find(cacheKey);
+    if (it != cache.end()) {
       cublasLtMatmulHeuristicResult_t chk{};
       if (cublasLtMatmulAlgoCheck(lt, desc, layA, layB, layC, layC, &it->second, &chk) == CUBLAS_STATUS_SUCCESS &&
           chk.state == CUBLAS_STATUS_SUCCESS && chk.workspaceSize <= (scaleFp16 ? wsSize : 0)) {
@@ -6214,7 +6215,7 @@ struct DenseGemmPlan {
     }
 
     if (!scaleFp16 && fixedFp32(lt, K, N)) {
-      g_denseAlgoCache[cacheKey] = algo;
+      cache[cacheKey] = algo;
       initialized = true;
       return;
     }
@@ -6239,9 +6240,15 @@ struct DenseGemmPlan {
     FC_CHECK_CUDA(cudaEventCreate(&e0));
     FC_CHECK_CUDA(cudaEventCreate(&e1));
 
-    for (int i = 0; i < nRes; i++) {
+    const auto tag = "dense-" + std::to_string(bucketB) + "-" + std::to_string(N) + "-" +
+      std::to_string(K) + "-" + std::to_string((int)computeType) + "-" + std::to_string(beta > 0.5f);
+    const auto saved = disk.read(tag, {nRes});
+    bool hit = false;
+    for (int pass = saved.empty() ? 0 : -1; pass < nRes; pass++) {
+      const int i = pass < 0 ? saved[0] : pass;
       if (res[i].state != CUBLAS_STATUS_SUCCESS) continue;
       if (res[i].workspaceSize > wsSize) continue;
+      if (policy == TuneMode::Preset || pass < 0) { bestIdx = i; hit = pass < 0; break; }
       if (cublasLtMatmul(lt, desc, aPtr, dummyB, layA, dummyA, layB, bPtr, dummyC, layC, dummyC, layC, &res[i].algo, ws, wsSize, st) != CUBLAS_STATUS_SUCCESS)
         continue;
       FC_CHECK_CUDA(cudaStreamSynchronize(st));
@@ -6262,16 +6269,17 @@ struct DenseGemmPlan {
 
     if (bestIdx < 0) {
       if (computeType == CUBLAS_COMPUTE_16F) {
-        initLocked(gpuIdx, lt, ws, wsSize, M, N, K, beta, dummyA, dummyB, dummyC, CUBLAS_COMPUTE_32F);
+        initLocked(gpuIdx, lt, ws, wsSize, M, N, K, beta, dummyA, dummyB, dummyC, CUBLAS_COMPUTE_32F, policy, disk);
         return;
       }
       throw std::runtime_error("FastCUDA DenseGemmPlan: no valid cuBLASLt heuristic found (M=" +
         std::to_string(M) + " N=" + std::to_string(N) + " K=" + std::to_string(K) +
         " nRes=" + std::to_string(nRes) + ")");
     }
+    if (!hit) disk.save(tag, {bestIdx});
     algo = res[bestIdx].algo;
     // A fallback chosen for this batch must not replace the fixed plan.
-    if (scaleFp16) g_denseAlgoCache[cacheKey] = algo;
+    if (scaleFp16) cache[cacheKey] = algo;
     initialized = true;
   }
 
@@ -6302,10 +6310,10 @@ struct BlkGemmPlan {
   bool initialized = false;
   float betaVal = 0.0f;
 
-  // Must be called with g_fcGlobalMutex held!
+  // Caller holds the device group planning mutex.
   void initLocked(int gpuIdx, cublasLtHandle_t lt, void* ws, size_t wsSize,
                   int Mp, int N, int K, float beta,
-                  void* dummyA, void* dummyB, void* dummySA, void* dummySB, void* dummyC) {
+                  void* dummyA, void* dummyB, void* dummySA, void* dummySB, void* dummyC, TuneMode policy, const TimingCache& disk) {
     destroy();
     betaVal = beta;
     FC_CHECK_LT(cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F));
@@ -6323,9 +6331,10 @@ struct BlkGemmPlan {
     FC_CHECK_LT(cublasLtMatrixLayoutCreate(&layC, CUDA_R_16F,     N, Mp, N));
 
     const int bucketB = bucketBatchSize(std::max(1, Mp / 361));
-    auto cacheKey = std::make_tuple(gpuIdx, bucketB, N, K, (int)(beta > 0.5f));
-    auto it = g_blkAlgoCache.find(cacheKey);
-    if (it != g_blkAlgoCache.end()) {
+    auto cacheKey = std::make_tuple(gpuIdx, bucketB, N, K, (int)(beta > 0.5f), policy);
+    auto& cache = disk.group<LtPlans>().block;
+    auto it = cache.find(cacheKey);
+    if (it != cache.end()) {
       cublasLtMatmulHeuristicResult_t chk{};
       if (cublasLtMatmulAlgoCheck(lt, desc, layA, layB, layC, layC, &it->second, &chk) == CUBLAS_STATUS_SUCCESS &&
           chk.state == CUBLAS_STATUS_SUCCESS && chk.workspaceSize <= wsSize) {
@@ -6352,9 +6361,14 @@ struct BlkGemmPlan {
     FC_CHECK_CUDA(cudaEventCreate(&e0));
     FC_CHECK_CUDA(cudaEventCreate(&e1));
 
-    for (int i = 0; i < nRes; i++) {
+    const auto tag = "block-" + std::to_string(bucketB) + "-" + std::to_string(N) + "-" + std::to_string(K);
+    const auto saved = disk.read(tag, {nRes});
+    bool hit = false;
+    for (int pass = saved.empty() ? 0 : -1; pass < nRes; pass++) {
+      const int i = pass < 0 ? saved[0] : pass;
       if (res[i].state != CUBLAS_STATUS_SUCCESS) continue;
       if (res[i].workspaceSize > wsSize) continue;
+      if (policy == TuneMode::Preset || pass < 0) { bestIdx = i; hit = pass < 0; break; }
       if (cublasLtMatmul(lt, desc, &alpha, dummyB, layA, dummyA, layB, &betaVal, dummyC, layC, dummyC, layC, &res[i].algo, ws, wsSize, st) != CUBLAS_STATUS_SUCCESS)
         continue;
       if (cudaStreamSynchronize(st) != cudaSuccess) { (void)cudaGetLastError(); continue; }
@@ -6400,8 +6414,9 @@ struct BlkGemmPlan {
       destroy();
       return;
     }
+    if (!hit) disk.save(tag, {bestIdx});
     algo = res[bestIdx].algo;
-    g_blkAlgoCache[cacheKey] = algo;
+    cache[cacheKey] = algo;
     initialized = true;
   }
 
@@ -6726,7 +6741,8 @@ std::shared_ptr<SharedDeviceWeights> getOrCreateSharedWeights(
   // The GPU index in the cache key also fixes the architecture.
   const bool adaMixed = smVersion == 89 && mode == FastCudaMode::MIXED_FP8;
   const bool useStaticOut = mode == FastCudaMode::STATIC_INT8 || adaMixed;
-  std::lock_guard<std::mutex> lock(g_fcGlobalMutex);
+  static std::mutex weightsMutex;
+  std::lock_guard<std::mutex> lock(weightsMutex);
   auto key = std::make_tuple(gpuIdx, model.modelIdentity, (static_cast<int>(mode) << 1) | int(enableMxfp8));
   auto it = g_sharedWeightsCache.find(key);
   if (it != g_sharedWeightsCache.end()) {
@@ -6820,12 +6836,20 @@ struct TunedVariantSet {
   int i8Dn128PostBnVar = 0;
 };
 
-// (gpu, bucketB, hasMask, mode) -> TunedVariantSet
-std::map<std::tuple<int, int, int, int>, TunedVariantSet> g_tunedSetCache;
+// Serialize the first sweep and publication only within one GPU type.
+// The fast launch path does not need this lock once its graph exists.
+struct GoPlans {
+  std::mutex mutex;
+  std::map<int, int> activeHandles;
+  std::map<std::tuple<int, int, int, int, TuneMode>, int> chunks;
+  std::map<std::tuple<int, int, int, int, TuneMode, bool>, TunedVariantSet> variants;
+};
 
 struct BatchPlanEntry {
-  bool plansReady = false;
-  int chunkB = 0; // 0 or actualB = monolithic; < actualB = L2-resident micro-batch chunk size
+  // A raw chunk plan may be used by a larger batch even when the same
+  // number of rows run in smaller pieces as a standalone request.
+  bool chunkPlanReady = false;
+  int chunkB = 0; // 0 = unplanned, actualB = monolithic, otherwise split
   DenseGemmPlan planStem;
   DenseGemmPlan planHead;
   DenseGemmPlan planPreFp16;
@@ -6847,7 +6871,7 @@ struct BatchPlanEntry {
 #if CUDART_VERSION >= 12080
     planDnMx8.destroy();
 #endif
-    plansReady = false;
+    chunkPlanReady = false;
     chunkB = 0;
   }
 };
@@ -6894,6 +6918,9 @@ struct FastCudaFullEngineImpl {
   int gpuIdx = 0;
   int smVersion = 86;
   int l2CacheBytes = 0;
+  TuneMode policy = TuneMode::Cached;
+  GoPlans* plans = nullptr;
+  TimingCache disk;
   int initConcurrentStreams = 1;
   bool registeredHandle = false;
   int maxBatchSize = 1;
@@ -7416,7 +7443,7 @@ struct FastCudaFullEngineImpl {
     }
   }
 
-  // ---- Two-Stage Bias-Free Autotuner (called under g_fcGlobalMutex!) ----
+  // ---- Two-Stage Bias-Free Autotuner (called under plans->mutex!) ----
   void seedSyntheticWorkspace(int actualB) {
     const int M = actualB * S;
     const int Mp_pad = (((M + 127) / 128) * 128) + 128;
@@ -7529,11 +7556,101 @@ struct FastCudaFullEngineImpl {
     return out;
   }
 
+  // Preserve the uploaded precision layout. Select only tile/fusion variants
+  // that the corresponding SM86, SM89 and SM120 tuners can use.
+  TunedVariantSet presetForBatch(int batch) const {
+    TunedVariantSet tv;
+    tv.valid = true;
+    const bool single = batch == 1;
+    if (useStaticOut) {
+      // B11, RTX 3080, two streams. Variant zero of DualGrp128 has
+      // different gate rounding, so keep the same warp family as AUTO.
+      tv.attnVar = single ? 8 : batch <= 16 ? 10 : 1;
+      tv.i8PreVar = single ? 8 : batch <= 4 ? 5 : batch <= 16 ? 2 : 6;
+      tv.i8PostVar = single ? 8 : batch <= 8 ? 9 : batch <= 16 ? 11 : 1;
+      tv.i8QkvVar = single ? 6 : batch <= 4 ? 1 : batch <= 8 ? 10 : 2;
+      tv.i8OutTokVar = single ? 8 : batch <= 4 ? 5 : batch <= 16 ? 1 : 2;
+      tv.i8DualGrp128Var = 4;
+      tv.i8DnGrp128Var = batch <= 8 ? 2 : 0;
+      tv.useFusedDn128Rms = false;
+    }
+    else if (useMixedFp8) {
+      const bool ada = smVersion == 89;
+      tv.outMode = 1;
+      tv.useFusedOutRms = false;
+      tv.ffnMode = 5;
+      tv.attnFp16Var = single ? (ada ? 10 : 8) : (ada ? 1 : 10);
+      tv.i8PreVar = single ? (ada ? 7 : 8) : (ada ? 2 : 1);
+      tv.i8PostVar = single && !ada ? 8 : 11;
+      tv.i8QkvVar = single ? (ada ? 5 : 8) : (ada ? 10 : 1);
+      tv.i8OutTokVar = single ? (ada ? 5 : 8) : 11;
+      tv.fp8DualVar = single ? (ada ? 4 : 6) : (ada ? 3 : 4);
+      tv.fp8UgVar = ada ? 2 : 0;
+      tv.fp8DownVar = single ? (ada ? 5 : 8) : (ada ? 10 : 11);
+    }
+    else {
+      if (const char* out = std::getenv("KATAGO_FASTCUDA_OUT_MODE"))
+        tv.outMode = std::atoi(out) == 1 ? 1 : 0;
+      if (const char* group = std::getenv("KATAGO_FASTCUDA_FFN_GRP")) {
+        if (std::atoi(group) == 64) tv.ffnMode = 1;
+        if (std::atoi(group) == 8 && enableMxfp8) tv.ffnMode = 4;
+      }
+    }
+    return tv;
+  }
+
   TunedVariantSet autotuneForBatchLocked(int actualB, const BatchPlanEntry& bp) {
     const int bucketB = bucketBatchSize(actualB);
-    auto cacheKey = std::make_tuple(gpuIdx, bucketB, (int)hasMask, (int)mode);
-    if (auto it = g_tunedSetCache.find(cacheKey); it != g_tunedSetCache.end()) {
+    auto cacheKey = std::make_tuple(gpuIdx, bucketB, (int)hasMask, (int)mode, policy, multiStream);
+    if (auto it = plans->variants.find(cacheKey); it != plans->variants.end()) {
       return it->second;
+    }
+
+    const std::string tag = "tiles-" + std::to_string(bucketB);
+    const auto values = disk.read(tag, {
+      2,19,19,12,2,3,12,12,8,12,2,3,6,7,3,12,6,5,7,2,7,9,2,3,2,3,2,3,2,3
+    });
+    if (!values.empty()) {
+      TunedVariantSet tv;
+      tv.outMode = values[0];
+      tv.attnVar = values[1];
+      tv.attnFp16Var = values[2];
+      tv.i8PreVar = values[3];
+      tv.useFusedPreRms = values[4];
+      tv.i8PreRmsVar = values[5];
+      tv.i8PostVar = values[6];
+      tv.i8QkvVar = values[7];
+      tv.i8OutGrpVar = values[8];
+      tv.i8OutTokVar = values[9];
+      tv.useFusedOutRms = values[10];
+      tv.i8OutRmsVar = values[11];
+      tv.ffnMode = values[12];
+      tv.fp8DualVar = values[13];
+      tv.fp8UgVar = values[14];
+      tv.fp8DownVar = values[15];
+      tv.i8DualGrp64Var = values[16];
+      tv.i8DualGrp128Var = values[17];
+      tv.i8DualMx8Var = values[18];
+      tv.useCustomMx8Dn = values[19];
+      tv.i8DnGrp64Var = values[20];
+      tv.i8DnGrp128Var = values[21];
+      tv.useFusedDn64Rms = values[22];
+      tv.i8Dn64RmsVar = values[23];
+      tv.useFusedDn128Rms = values[24];
+      tv.i8Dn128RmsVar = values[25];
+      tv.useFusedDn64PostBn = values[26];
+      tv.i8Dn64PostBnVar = values[27];
+      tv.useFusedDn128PostBn = values[28];
+      tv.i8Dn128PostBnVar = values[29];
+      // Tile indices must agree with the weight layout and available instructions.
+      const bool mixed = tv.ffnMode == 5 && tv.outMode == 1 && !tv.useFusedOutRms;
+      const bool int8 = tv.ffnMode == 1 || tv.ffnMode == 2 || (tv.ffnMode == 4 && enableMxfp8);
+      if ((useMixedFp8 ? mixed : int8) &&
+          (!useStaticOut || (tv.outMode == 0 && tv.ffnMode == 2 && tv.i8DualGrp128Var > 0))) {
+        tv.valid = true;
+        plans->variants[cacheKey] = tv;
+        return tv;
+      }
     }
 
     const int M = actualB * S;
@@ -8008,13 +8125,23 @@ struct FastCudaFullEngineImpl {
     clearWorkspaceAfterTune();
 
     tv.valid = true;
-    g_tunedSetCache[cacheKey] = tv;
+    disk.save(tag, {
+      tv.outMode, tv.attnVar, tv.attnFp16Var, tv.i8PreVar,
+      tv.useFusedPreRms, tv.i8PreRmsVar, tv.i8PostVar, tv.i8QkvVar,
+      tv.i8OutGrpVar, tv.i8OutTokVar, tv.useFusedOutRms, tv.i8OutRmsVar,
+      tv.ffnMode, tv.fp8DualVar, tv.fp8UgVar, tv.fp8DownVar,
+      tv.i8DualGrp64Var, tv.i8DualGrp128Var, tv.i8DualMx8Var, tv.useCustomMx8Dn,
+      tv.i8DnGrp64Var, tv.i8DnGrp128Var, tv.useFusedDn64Rms, tv.i8Dn64RmsVar,
+      tv.useFusedDn128Rms, tv.i8Dn128RmsVar, tv.useFusedDn64PostBn, tv.i8Dn64PostBnVar,
+      tv.useFusedDn128PostBn, tv.i8Dn128PostBnVar
+    });
+    plans->variants[cacheKey] = tv;
     if (const char* envV = std::getenv("KATAGO_FASTCUDA_VERBOSE")) {
       if (envV[0] == '1') {
         std::fprintf(stderr,
           "[FC_GO_TUNE] gpu=%d SM%d L2=%dMB B=%d(bkt=%d) mask=%d streams=%d fp16O=%d outM=%d(aG=%d,aF=%d,oG=%d,oT=%d,fO=%d:%d) pre=%d(f=%d:%d) post=%d qkv=%d ffnM=%d(du64=%d,dn64=%d | du128=%d,dn128=%d | duMx8=%d,custDn=%d | duFp8=%d,ugFp8=%d,dnFp8=%d)\n",
           gpuIdx, smVersion, l2CacheBytes / (1024 * 1024), actualB, bucketB, (int)hasMask,
-          std::max(initConcurrentStreams, g_activeHandlesPerGpu[gpuIdx]), (int)fp16Outer,
+          std::max(initConcurrentStreams, plans->activeHandles[gpuIdx]), (int)fp16Outer,
           tv.outMode, tv.attnVar, tv.attnFp16Var, tv.i8OutGrpVar, tv.i8OutTokVar, (int)tv.useFusedOutRms, tv.i8OutRmsVar,
           tv.i8PreVar, (int)tv.useFusedPreRms, tv.i8PreRmsVar, tv.i8PostVar, tv.i8QkvVar,
           tv.ffnMode,
@@ -8029,16 +8156,16 @@ struct FastCudaFullEngineImpl {
 
   void ensureSingleChunkPlanLocked(int curB) {
     BatchPlanEntry& bp = batchPlans[(size_t)curB];
-    if (bp.plansReady) return;
+    if (bp.chunkPlanReady) return;
 
     const int M = curB * S;
     const int Mp = ((M + 127) / 128) * 128;
 
-    bp.planStem.initLocked(gpuIdx, lt, ws, wsSize, Mp, OUTER_C, 224, 0.0f, d_scratch, weights->d_w_stem, d_x_outer, CUBLAS_COMPUTE_32F);
-    bp.planHead.initLocked(gpuIdx, lt, ws, wsSize, Mp, 384, OUTER_C, 0.0f, d_scratch, weights->d_w_pgv, d_x_inner, CUBLAS_COMPUTE_32F);
+    bp.planStem.initLocked(gpuIdx, lt, ws, wsSize, Mp, OUTER_C, 224, 0.0f, d_scratch, weights->d_w_stem, d_x_outer, CUBLAS_COMPUTE_32F, policy, disk);
+    bp.planHead.initLocked(gpuIdx, lt, ws, wsSize, Mp, 384, OUTER_C, 0.0f, d_scratch, weights->d_w_pgv, d_x_inner, CUBLAS_COMPUTE_32F, policy, disk);
     if (fp16Outer) {
-      bp.planPreFp16.initLocked (gpuIdx, lt, ws, wsSize, Mp, INNER_C, OUTER_C, 0.0f, d_scratch, weights->blocks[0].w_pre_h,  d_x_inner, CUBLAS_COMPUTE_16F);
-      bp.planPostFp16.initLocked(gpuIdx, lt, ws, wsSize, Mp, OUTER_C, INNER_C, 1.0f, d_scratch, weights->blocks[0].w_post_h, d_x_outer, CUBLAS_COMPUTE_16F);
+      bp.planPreFp16.initLocked (gpuIdx, lt, ws, wsSize, Mp, INNER_C, OUTER_C, 0.0f, d_scratch, weights->blocks[0].w_pre_h,  d_x_inner, CUBLAS_COMPUTE_16F, policy, disk);
+      bp.planPostFp16.initLocked(gpuIdx, lt, ws, wsSize, Mp, OUTER_C, INNER_C, 1.0f, d_scratch, weights->blocks[0].w_post_h, d_x_outer, CUBLAS_COMPUTE_16F, policy, disk);
     }
 #if CUDART_VERSION >= 12080
     if (enableMxfp8 && !weights->allInner.empty() && weights->allInner[0]->w_down_mx8 != nullptr) {
@@ -8047,19 +8174,18 @@ struct FastCudaFullEngineImpl {
       bp.planDnMx8.initLocked(
         gpuIdx, lt, ws, wsSize, Mp, INNER_C, FFN_DIM, 1.0f,
         d_qbuf, weights->allInner[0]->w_down_mx8,
-        d_mx_scale, weights->allInner[0]->s_down_mx8, d_x_inner);
+        d_mx_scale, weights->allInner[0]->s_down_mx8, d_x_inner, policy, disk);
     }
 #endif
-    bp.tv = autotuneForBatchLocked(curB, bp);
-    bp.chunkB = curB;
-    bp.plansReady = true;
+    bp.tv = policy != TuneMode::Preset ? autotuneForBatchLocked(curB, bp) : presetForBatch(curB);
+    bp.chunkPlanReady = true;
   }
 
   void ensureBatchPlansLocked(int actualB) {
     BatchPlanEntry& bp = batchPlans[(size_t)actualB];
-    if (bp.plansReady && bp.chunkB > 0) return;
+    if (bp.chunkB > 0) return;
 
-    const int liveStreams = std::max(initConcurrentStreams, g_activeHandlesPerGpu[gpuIdx]);
+    const int liveStreams = std::max(initConcurrentStreams, plans->activeHandles[gpuIdx]);
     multiStream = (liveStreams >= 2);
 
     // Determine L2-resident micro-batch chunkB (portable across ALL GPUs via prop.l2CacheSize!)
@@ -8068,9 +8194,10 @@ struct FastCudaFullEngineImpl {
     if (envChunk != nullptr && envChunk[0] != '\0') {
       int req = std::atoi(envChunk);
       if (req > 0 && req < actualB) chosenChunkB = req;
-    } else if (actualB >= 32 && l2CacheBytes >= 16 * 1024 * 1024) {
-      auto ck = std::make_tuple(gpuIdx, actualB, (int)hasMask, ((int)mode << 4) | std::min(liveStreams, 8));
-      if (auto it = g_chunkBCache.find(ck); it != g_chunkBCache.end()) {
+    } else if ((multiStream || policy != TuneMode::Preset) && actualB >= 32 && l2CacheBytes >= 16 * 1024 * 1024) {
+      // Multi-stream chunk sizes use a static L2 rule, not a timing sweep.
+      auto ck = std::make_tuple(gpuIdx, actualB, (int)hasMask, ((int)mode << 4) | std::min(liveStreams, 8), policy);
+      if (auto it = plans->chunks.find(ck); it != plans->chunks.end()) {
         chosenChunkB = it->second;
       } else if (liveStreams >= 2) {
         // Multi-stream: each concurrent stream shares L2 -> cap chunkB so liveStreams * workingSet fits in L2!
@@ -8082,15 +8209,19 @@ struct FastCudaFullEngineImpl {
         else if (effL2MB >= 24) capB = 16;
         else                    capB = 16;
         if (actualB > capB && (actualB % capB) == 0) chosenChunkB = capB;
-        g_chunkBCache[ck] = chosenChunkB;
+        plans->chunks[ck] = chosenChunkB;
       } else {
         // Single-stream: directly A-B-B-A benchmark monolithic vs L2-friendly chunk candidates!
         std::vector<int> cands = {actualB};
         if (actualB > 64 && (actualB % 64) == 0) cands.push_back(64);
         if (actualB > 32 && (actualB % 32) == 0) cands.push_back(32);
         if (actualB > 16 && (actualB % 16) == 0 && l2CacheBytes <= 64 * 1024 * 1024) cands.push_back(16);
-        for (int cb : cands) ensureSingleChunkPlanLocked(cb);
-        if (cands.size() > 1) {
+        const std::string tag = "chunk-" + std::to_string(actualB);
+        const auto saved = disk.read(tag, {(int)cands.size()});
+        if (!saved.empty()) {
+          chosenChunkB = cands[saved[0]];
+        } else if (cands.size() > 1) {
+          for (int cb : cands) ensureSingleChunkPlanLocked(cb);
           seedSyntheticWorkspace(actualB);
           cudaEvent_t e0 = nullptr, e1 = nullptr;
           FC_CHECK_CUDA(cudaEventCreate(&e0));
@@ -8125,11 +8256,12 @@ struct FastCudaFullEngineImpl {
             if ((tB1 + tB2) < (tA1 + tA2) * 0.992f) bestCb = cands[i];
           }
           chosenChunkB = bestCb;
+          disk.save(tag, {(int)(std::find(cands.begin(), cands.end(), bestCb) - cands.begin())});
           FC_CHECK_CUDA(cudaEventDestroy(e0));
           FC_CHECK_CUDA(cudaEventDestroy(e1));
           clearWorkspaceAfterTune();
         }
-        g_chunkBCache[ck] = chosenChunkB;
+        plans->chunks[ck] = chosenChunkB;
       }
       if (const char* envV = std::getenv("KATAGO_FASTCUDA_VERBOSE")) {
         if (envV[0] == '1') {
@@ -8139,15 +8271,10 @@ struct FastCudaFullEngineImpl {
       }
     }
 
-    if (chosenChunkB == actualB) {
-      ensureSingleChunkPlanLocked(actualB);
-    } else {
-      ensureSingleChunkPlanLocked(chosenChunkB);
-      const int rem = actualB % chosenChunkB;
-      if (rem > 0) ensureSingleChunkPlanLocked(rem);
-      bp.chunkB = chosenChunkB;
-      bp.plansReady = true;
-    }
+    ensureSingleChunkPlanLocked(chosenChunkB);
+    const int rem = actualB % chosenChunkB;
+    if (rem > 0) ensureSingleChunkPlanLocked(rem);
+    bp.chunkB = chosenChunkB;
   }
 
   void enqueueForwardChunk(int bOff, int curB, const BatchPlanEntry& bp, cudaStream_t s) const {
@@ -8231,12 +8358,13 @@ struct FastCudaFullEngineImpl {
 
   void init(
     int gpu, int maxB, bool nhwcIn, bool maskFlag, FastCudaMode reqMode,
-    const HostModelData& model, int concurrentStreams
+    const HostModelData& model, int concurrentStreams, const TuneSettings& tune
   ) {
     gpuIdx = gpu;
     maxBatchSize = maxB;
     inputsUseNHWC = nhwcIn;
     hasMask = maskFlag;
+    policy = tune.mode;
     initConcurrentStreams = std::max(1, concurrentStreams);
     multiStream = (initConcurrentStreams >= 2);
 
@@ -8276,11 +8404,15 @@ struct FastCudaFullEngineImpl {
     if (useMixedFp8) mode = useFastFp8 ? FastCudaMode::FAST_FP8 : FastCudaMode::MIXED_FP8;
     else if (useStaticOut) mode = FastCudaMode::STATIC_INT8;
     else if (!fp16Outer) mode = FastCudaMode::INT8_ALL;
+    disk = TimingCache(tune, gpuIdx, "b11", {
+      (int)mode, (int)hasMask, (int)inputsUseNHWC, (int)enableMxfp8, initConcurrentStreams
+    });
+    plans = &disk.group<GoPlans>();
     wsSize = enableMxfp8 ? (16 * 1024 * 1024) : (8 * 1024 * 1024);
 
     {
-      std::lock_guard<std::mutex> lock(g_fcGlobalMutex);
-      g_activeHandlesPerGpu[gpuIdx] += 1;
+      std::lock_guard<std::mutex> lock(plans->mutex);
+      plans->activeHandles[gpuIdx] += 1;
       registeredHandle = true;
     }
 
@@ -8385,6 +8517,21 @@ struct FastCudaFullEngineImpl {
     FC_CHECK_CUDA(cudaStreamSynchronize(stream));
 
     batchPlans.resize((size_t)(maxBatchSize + 1));
+    if (policy != TuneMode::Preset) {
+      // A chunk-size comparison can run a complete forward pass before
+      // the first input upload. Provide a valid empty board for it.
+      FC_CHECK_CUDA(cudaMemsetAsync(d_in_spatial, 0, (size_t)maxBatchSize * 22 * S * sizeof(float), stream));
+      FC_CHECK_CUDA(cudaMemsetAsync(d_in_global, 0, (size_t)maxBatchSize * 19 * sizeof(float), stream));
+      FC_CHECK_CUDA(cudaStreamSynchronize(stream));
+      // A single worker owns the entire sweep for this device type. Visit
+      // large shapes first so the top of each bucket represents that bucket,
+      // independent of the first search. Other cards install their local
+      // Lt plans from the shared choices. Graph capture remains per worker.
+      std::lock_guard<std::mutex> lock(plans->mutex);
+      for (int b = maxBatchSize; b >= 1; --b)
+        ensureBatchPlansLocked(b);
+      FC_CHECK_CUDA(cudaStreamSynchronize(stream));
+    }
   }
 
   void launchForwardAsync(int actualB, bool isWarmup) {
@@ -8394,9 +8541,13 @@ struct FastCudaFullEngineImpl {
       return;
     }
 
-    std::lock_guard<std::mutex> lock(g_fcGlobalMutex);
     FC_CHECK_CUDA(cudaSetDevice(gpuIdx));
-    ensureBatchPlansLocked(actualB);
+    if (bp.chunkB == 0) {
+      // Only mode 1 defers static selection until a batch is first used.
+      std::lock_guard<std::mutex> lock(plans->mutex);
+      ensureBatchPlansLocked(actualB);
+    }
+    // After planning, the graph, stream and scratch buffers are worker-local.
 
     if (isWarmup) {
       enqueueForward(actualB, bp, stream);
@@ -8416,9 +8567,9 @@ struct FastCudaFullEngineImpl {
 
   void destroy() noexcept {
     if (registeredHandle) {
-      std::lock_guard<std::mutex> lock(g_fcGlobalMutex);
-      auto it = g_activeHandlesPerGpu.find(gpuIdx);
-      if (it != g_activeHandlesPerGpu.end() && it->second > 0) it->second -= 1;
+      std::lock_guard<std::mutex> lock(plans->mutex);
+      auto it = plans->activeHandles.find(gpuIdx);
+      if (it != plans->activeHandles.end() && it->second > 0) it->second -= 1;
       registeredHandle = false;
     }
     (void)cudaSetDevice(gpuIdx);
@@ -8443,9 +8594,9 @@ FastCudaFullEngine::~FastCudaFullEngine() { delete impl; impl = nullptr; }
 
 void FastCudaFullEngine::init(
   int gpuIdx, int maxBatchSize, bool inputsUseNHWC, bool hasMask,
-  FastCudaMode mode, const HostModelData& model, int concurrentStreams
+  FastCudaMode mode, const HostModelData& model, int concurrentStreams, const TuneSettings& tune
 ) {
-  impl->init(gpuIdx, maxBatchSize, inputsUseNHWC, hasMask, mode, model, concurrentStreams);
+  impl->init(gpuIdx, maxBatchSize, inputsUseNHWC, hasMask, mode, model, concurrentStreams, tune);
 }
 
 void FastCudaFullEngine::uploadGlobalAsync(int actualBatchSize, const float* hostGlobal) {

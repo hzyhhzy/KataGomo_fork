@@ -18,12 +18,13 @@ enum class Profile { Native, Generic, TF2_384, TF3_512, TF3_768 };
 Profile selectProfile(const ModelDesc& desc, int nnXLen, int nnYLen, ConfigParser& cfg);
 const char* profileName(Profile profile);
 bool supportsFastKernels(int major, int minor);
+std::string startupGroup(const ::ComputeContext* context, int gpu);
 
 namespace b11 {
 struct ComputeContext;
 struct Worker;
 std::shared_ptr<ComputeContext> prepare(
-  const ModelDesc& desc, const std::vector<int>& gpus, int x, int y, Logger* logger, ConfigParser& cfg);
+  const ModelDesc& desc, const std::vector<int>& gpus, int x, int y, Logger* logger, ConfigParser& cfg, const std::string& home);
 std::shared_ptr<Worker> createWorker(
   const ComputeContext& ctx, Logger* logger, int maxBatch, bool exact, bool nhwc, int gpu);
 void evaluate(Worker& worker, int batch, NNResultBuf** inputs, std::vector<NNOutput*>& outputs);

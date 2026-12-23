@@ -5978,7 +5978,7 @@ ComputeContext* NeuralNet::createComputeContext(
      context->useMmaAttentionMode != enabled_t::False && context->mmaAttentionFP16Accum) {
     context->fastProfile = fc::selectProfile(loadedModel->modelDesc,nnXLen,nnYLen,cfg);
     if(context->fastProfile == fc::Profile::TF3_768)
-      context->b11 = fc::b11::prepare(loadedModel->modelDesc,gpuIdxs,nnXLen,nnYLen,logger,cfg);
+      context->b11 = fc::b11::prepare(loadedModel->modelDesc,gpuIdxs,nnXLen,nnYLen,logger,cfg,homeDataDirOverride);
   }
 #endif
   return context.release();
@@ -6433,6 +6433,18 @@ static void checkMaxBatchSizeForKernels(const ComputeContext* context, const Loa
 }
 
 #ifdef KATAGO_GPU_CUDA
+#ifdef KATAGO_FASTCUDA
+std::string fc::startupGroup(const ::ComputeContext* context, int gpu) {
+  if(!context || !context->b11)
+    return {};
+  cudaDeviceProp prop{};
+  CUDA_ERR("FastCUDA startup",cudaGetDeviceProperties(&prop,gpu < 0 ? 0 : gpu));
+  if(!fc::supportsFastKernels(prop.major,prop.minor))
+    return {};
+  return std::string(prop.name) + "|" + std::to_string(prop.multiProcessorCount) + "|" +
+         std::to_string(prop.l2CacheSize) + "|" + std::to_string(prop.sharedMemPerBlockOptin);
+}
+#endif
 ComputeHandle* NeuralNet::createComputeHandle(
   ComputeContext* context,
   const LoadedModel* loadedModel,

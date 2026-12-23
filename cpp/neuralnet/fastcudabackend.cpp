@@ -1,5 +1,6 @@
 #if defined(USE_FASTCUDA_BACKEND) || defined(KATAGO_FASTCUDA)
 #include "fastcuda_dispatch.h"
+#include "fastcuda_tuning.inc"
 
 #include "../neuralnet/nninterface.h"
 #include "../neuralnet/fastcuda_engine.h"
@@ -526,13 +527,15 @@ struct ComputeContext {
   int nnXLen;
   int nnYLen;
   fc::FastCudaMode mode;
+  fc::TuneSettings tuning;
   map<int, int> streamsPerGpu;
 
-  ComputeContext(const vector<int>& gpuIdxs, int xLen, int yLen, Logger* logger, ConfigParser& cfg)
+  ComputeContext(const vector<int>& gpuIdxs, int xLen, int yLen, Logger* logger, ConfigParser& cfg, const string& home)
     : nnXLen(xLen), nnYLen(yLen), mode(fc::FastCudaMode::AUTO) {
     if(nnXLen <= 0 || nnYLen <= 0 || nnXLen > 19 || nnYLen > 19)
       throw StringError("FastCUDA Go backend requires nnXLen <= 19 and nnYLen <= 19");
 
+    tuning = fc::tuneSettings(fc::readTuneMode(cfg),home);
     std::set<int> distinctGpus;
     for(int g : gpuIdxs) {
       const int idx = (g < 0) ? 0 : g;
@@ -618,7 +621,8 @@ struct ComputeHandle {
       hasMask,
       ctx->mode,
       host,
-      concurrentStreams
+      concurrentStreams,
+      ctx->tuning
     );
 
     if(logger != nullptr) {
@@ -628,6 +632,7 @@ struct ComputeHandle {
         "FastCUDA SM" + Global::intToString(prop.major) + Global::intToString(prop.minor) +
         " (" + string(prop.name) + ") initialized: gpu=" + Global::intToString(gpuIdx) +
         " nnBuf=" + Global::intToString(nnXLen) + "x" + Global::intToString(nnYLen) +
+        " tuneMode=" + Global::intToString((int)ctx->tuning.mode) +
         " maxB=" + Global::intToString(maxBatchSize) +
         " streams=" + Global::intToString(concurrentStreams) +
         " mask=" + string(engine->isMasked() ? "1" : "0") +
@@ -796,10 +801,9 @@ ComputeContext* NeuralNet::createComputeContext(
   const LoadedModel* loadedModel,
   ConfigParser& cfg
 ) {
-  (void)homeDataDirOverride;
   (void)useFP16Mode;
   (void)loadedModel;
-  return new ComputeContext(gpuIdxs, nnXLen, nnYLen, logger, cfg);
+  return new ComputeContext(gpuIdxs, nnXLen, nnYLen, logger, cfg, homeDataDirOverride);
 }
 void NeuralNet::freeComputeContext(ComputeContext* computeContext) { delete computeContext; }
 
@@ -975,9 +979,9 @@ struct Worker {
 };
 
 std::shared_ptr<ComputeContext> prepare(
-  const ModelDesc& desc, const std::vector<int>& gpus, int x, int y, Logger* logger, ConfigParser& cfg
+  const ModelDesc& desc, const std::vector<int>& gpus, int x, int y, Logger* logger, ConfigParser& cfg, const string& home
 ) {
-  auto ctx = std::make_shared<ComputeContext>(gpus, x, y, logger, cfg);
+  auto ctx = std::make_shared<ComputeContext>(gpus, x, y, logger, cfg, home);
   buildHostModelData(desc, &desc, ctx->hostData);
   return ctx;
 }

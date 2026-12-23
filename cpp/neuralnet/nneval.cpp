@@ -1,6 +1,10 @@
 #include "../neuralnet/nneval.h"
 #include "../neuralnet/modelversion.h"
 #include "../core/test.h"
+#ifdef KATAGO_FASTCUDA
+#include "../neuralnet/fastcuda_dispatch.h"
+#include <map>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -19,6 +23,23 @@ using namespace std;
 // GPU that need setup the first handle never triggered.
 class ComputeHandleStartupLatch {
  public:
+#ifdef KATAGO_FASTCUDA
+  // One leader per B11 device type, so an unrelated GPU need not wait
+  // for another type's sweep. All other backends keep the original gate.
+  ComputeHandleStartupLatch& forDevice(const ComputeContext* context, int gpu) {
+    const std::string key = fc::startupGroup(context,gpu);
+    if(key.empty())
+      return *this;
+    std::lock_guard<std::mutex> lock(mutex);
+    auto& group = deviceGroups[key];
+    if(!group)
+      group = std::make_unique<ComputeHandleStartupLatch>();
+    return *group;
+  }
+#else
+  ComputeHandleStartupLatch& forDevice(const ComputeContext*, int) { return *this; }
+#endif
+
   // Held by one server thread while it builds and warms up its handle. The constructor blocks
   // until it is this thread's turn. finish() (or destruction, including during exception
   // unwinding) lets the waiting threads go.
@@ -65,6 +86,9 @@ class ComputeHandleStartupLatch {
   std::condition_variable leaderDoneCV;
   bool leaderClaimed;
   bool leaderDone;
+#ifdef KATAGO_FASTCUDA
+  std::map<std::string,std::unique_ptr<ComputeHandleStartupLatch>> deviceGroups;
+#endif
 };
 
 //-------------------------------------------------------------------------------------
@@ -730,7 +754,7 @@ NNEvalBenchmarkResult NNEvaluator::benchmarkPureForward(
     threads.emplace_back([&,threadIdx]() {
       try {
         // Same startup ordering as serve().
-        ComputeHandleStartupLatch::Turn startupTurn(startupLatch);
+        ComputeHandleStartupLatch::Turn startupTurn(startupLatch.forDevice(computeContext,gpuIdxByServerThread[threadIdx]));
         ComputeHandle* gpuHandle = NeuralNet::createComputeHandle(
           computeContext,
           loadedModel,
@@ -872,7 +896,7 @@ void NNEvaluator::serve(
 
   ComputeHandle* gpuHandle = NULL;
   if(loadedModel != NULL) {
-    ComputeHandleStartupLatch::Turn startupTurn(*handleStartupLatch);
+    ComputeHandleStartupLatch::Turn startupTurn(handleStartupLatch->forDevice(computeContext,gpuIdxForThisThread));
     gpuHandle = NeuralNet::createComputeHandle(
       computeContext,
       loadedModel,

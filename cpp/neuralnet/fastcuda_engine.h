@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include "fastcuda_tuning.h"
 #include <string>
 #include <vector>
 
@@ -177,7 +178,8 @@ class FastCudaFullEngine {
     bool hasMask,
     FastCudaMode mode,
     const HostModelData& model,
-    int concurrentStreams = 1
+    int concurrentStreams = 1,
+    const TuneSettings& tuning = TuneSettings{}
   );
 
   void uploadGlobalAsync(int actualBatchSize, const float* hostGlobal);
