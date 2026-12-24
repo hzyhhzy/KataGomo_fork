@@ -19,10 +19,10 @@ struct FastCudaConfig {
 
   explicit FastCudaConfig(ConfigParser& cfg)
     : gpus(enabled && cfg.contains("numNNServerThreadsPerModel") ? cfg.getInt("numNNServerThreadsPerModel",1,1024) : 1),
-      streams(enabled && cfg.contains("stream") ? cfg.getInt("stream",1,1024) : 2),
+      streams(enabled && cfg.contains("fastcudaNumStreams") ? cfg.getInt("fastcudaNumStreams",1,1024) : 2),
       fixedBatch(enabled && cfg.contains("nnMaxBatchSize") ? cfg.getInt("nnMaxBatchSize",1,65535) : 0) {
     if(gpus * streams > 1024)
-      throw StringError("FastCUDA: numNNServerThreadsPerModel * stream must not exceed 1024");
+      throw StringError("FastCUDA: numNNServerThreadsPerModel * fastcudaNumStreams must not exceed 1024");
   }
 
   void expand(std::vector<int>& mapping) const {

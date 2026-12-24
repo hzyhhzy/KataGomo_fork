@@ -10,14 +10,14 @@
 
 ## 路径选择
 
-新配置每卡一条设备映射。已有手动重复映射的配置可加 `stream = 1`。详见 [FastCUDA 的 stream 和动态 batch](../fastcuda-20261221/README.md#fastcuda-的-stream-和动态-batch)。
+新配置每卡一条设备映射。已有手动重复映射的配置可加 `fastcudaNumStreams = 1`。详见 [FastCUDA 的 fastcudaNumStreams 和动态 batch](../fastcuda-20261221/README.md#fastcuda-的-fastcudanumstreams-和动态-batch)。
 
 RTX 30、40、50 系的每一类都提供三个专属配置和一条通用路径。普通用法是让引擎按模型结构自动选择。下面是单卡示例。每批最多 32 个局面，两个推理线程各使用一条 CUDA 流。复现下表参数时按显卡和模型修改 `nnMaxBatchSize` 即可，始终保留这两个推理线程。
 
 ```ini
 fastcudaPath = auto
 numNNServerThreadsPerModel = 1
-stream = 2
+fastcudaNumStreams = 2
 nnMaxBatchSize = 32
 gpuToUseThread0 = 0
 ```

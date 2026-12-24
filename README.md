@@ -2,7 +2,7 @@
 
 [FastCUDA · 围棋 Transformer 多尺寸配置、精度与三卡实测](docs/fastcuda-models/README.md) · [上一轮 b11 调优](docs/fastcuda-20261221/README.md)
 
-[FastCUDA 的 stream 和动态 batch](docs/fastcuda-20261221/README.md#fastcuda-的-stream-和动态-batch) · 默认每卡两流。旧配置若已手动重复映射同一张卡，可加 `stream = 1` 保持原并发数。
+[FastCUDA 的 fastcudaNumStreams 和动态 batch](docs/fastcuda-20261221/README.md#fastcuda-的-fastcudanumstreams-和动态-batch) · 默认每卡两流。旧配置若已手动重复映射同一张卡，可加 `fastcudaNumStreams = 1` 保持原并发数。
 
 - [KataGo](#katago)
   - [Overview](#overview)

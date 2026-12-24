@@ -25,7 +25,7 @@ def invoke(cmd, env):
 def check(engine, model, cfg, env, path, profile, stack=None, *,
           nhwc=True, fp16=True, sizes="19,13,9", option=""):
     cfg.write_text(f"""numNNServerThreadsPerModel = 2
-stream = 1
+fastcudaNumStreams = 1
 nnCacheSizePowerOfTwo = 14
 nnMutexPoolSizePowerOfTwo = 10
 nnRandomize = false

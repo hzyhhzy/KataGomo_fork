@@ -48,7 +48,7 @@ def instrument(source, dest):
 def scan(exe, model, work, path, batches, streams, rounds, positions):
     cfg = work / "tune.cfg"
     cfg.write_text(f"""numNNServerThreadsPerModel = {streams}
-stream = 1
+fastcudaNumStreams = 1
 nnMaxBatchSize = 64
 nnCacheSizePowerOfTwo = 16
 nnMutexPoolSizePowerOfTwo = 14

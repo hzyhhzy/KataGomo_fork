@@ -27,11 +27,13 @@ def check(engine, model, work, verbose):
         if verbose or p.returncode or re.search(r"^\?", p.stdout, re.M):
             print(log[-2400:])
         assert p.returncode == 0 and not re.search(r"^\?", p.stdout, re.M), (mode, settings)
-        assert "Unused key 'stream'" not in log
+        assert "Unused key 'fastcudaNumStreams'" not in log
         return log
 
     def gtp(t, b, workers=2, **settings):
         log = run("gtp", settings)
+        if "stream" in settings:
+            assert "Unused key 'stream'" in log, log[-1800:]
         assert f"Using {t} CPU thread(s) for search" in log, log[-1800:]
         lines = [x for x in log.splitlines() if "FastCUDA SM" in x and "initialized:" in x]
         assert len(lines) == workers, lines
@@ -42,9 +44,10 @@ def check(engine, model, work, verbose):
     gtp(76, 24, nnMaxBatchSize=24)
     gtp(64, 20, numSearchThreads=64)
     gtp(20, 4, numSearchThreads=20)
-    gtp(20, 32, 1, stream=1, numSearchThreads=20, nnMaxBatchSize=32)
-    gtp(48, 8, 4, stream=2, numNNServerThreadsPerModel=2, cudaDeviceToUseThread1=0, nnMaxBatchSize=8)
-    gtp(29, 6, 3, stream=3, numSearchThreads0=29)
+    gtp(20, 32, 1, fastcudaNumStreams=1, numSearchThreads=20, nnMaxBatchSize=32)
+    gtp(48, 8, 4, fastcudaNumStreams=2, numNNServerThreadsPerModel=2, cudaDeviceToUseThread1=0, nnMaxBatchSize=8)
+    gtp(29, 6, 3, fastcudaNumStreams=3, numSearchThreads0=29)
+    gtp(52, 16, stream=1)  # The retired key must leave the default unchanged.
 
     def bench(settings, batches, *flags):
         log = run("benchmark", settings, "-sgf", str(sgf), "-t", "12,34,64", "-v", "48", "-n", "1", *flags)
@@ -53,6 +56,7 @@ def check(engine, model, work, verbose):
         print("benchmark", settings, flags, "=>", pairs, "OK", flush=True)
 
     bench({}, [4, 10, 20])
+    bench({"fastcudaNumStreams": 1}, [4, 14, 30])
     bench({"nnMaxBatchSize": 8}, [8, 8, 8])
     bench({"nnMaxBatchSize": 8}, [6, 6, 6], "-fixed-batch-size", "6")
 
