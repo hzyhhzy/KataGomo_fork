@@ -1,3 +1,4 @@
+#include "../program/fastcudaconfig.h"
 #include "../core/global.h"
 #include "../core/config_parser.h"
 #include "../core/fileutils.h"
@@ -137,6 +138,8 @@ static void printBatchSizeAdvice(
   int fixedBatchSize,
   int exampleNumThreads
 ) {
+  if(FastCudaConfig::enabled)
+    return;
   const bool configHasBatchSize = cfg.contains("nnMaxBatchSize");
   const string configBatchSizeStr = configHasBatchSize ? cfg.getString("nnMaxBatchSize") : string();
 
@@ -338,6 +341,8 @@ int MainCmds::benchmark(const vector<string>& args) {
     sgf = CompactSgf::parse(sgfData);
   }
 
+  const FastCudaConfig sizing(cfg);
+  sizing.fillMissing(cfg,false);
   SearchParams params = Setup::loadSingleParams(cfg,Setup::SETUP_FOR_BENCHMARK);
   params.maxVisits = maxVisits;
   params.maxPlayouts = maxVisits;
@@ -348,14 +353,19 @@ int MainCmds::benchmark(const vector<string>& args) {
   Setup::initializeSession(cfg);
 
   const NeuralNet::BatchPolicy backendPolicy = NeuralNet::getBatchPolicy(cfg);
+  if(FastCudaConfig::enabled) {
+    if(fixedBatchSize == -1 && !useHalfBatchSize && sizing.fixedBatch > 0)
+      fixedBatchSize = sizing.fixedBatch;
+    noHalfBatchSizeTest = true;
+    noServerThreadTest = true;
+  }
   const BatchSizeScheme batchSizeScheme =
     fixedBatchSize != -1 ? BatchSizeScheme::EXACT :
     useHalfBatchSize ? BatchSizeScheme::HALF_THREADS :
     noHalfBatchSizeTest ? BatchSizeScheme::BACKEND_DEFAULT :
     BatchSizeScheme::BACKEND_DEFAULT_AND_HALF;
 
-  // Like numSearchThreads, any nnMaxBatchSize in the config is ignored while sweeping.
-  if(cfg.contains("nnMaxBatchSize"))
+  if(!FastCudaConfig::enabled && cfg.contains("nnMaxBatchSize"))
     cout << "NOTE: Your config hardcodes nnMaxBatchSize = " + cfg.getString("nnMaxBatchSize") + ". This benchmark ignores it, and the notes at the end say how to keep it consistent with what was measured." << endl;
   if(batchSizeScheme == BatchSizeScheme::EXACT)
     cout << "Batch sizing: testing with exact batch size " << fixedBatchSize << "." << endl;
@@ -377,12 +387,15 @@ int MainCmds::benchmark(const vector<string>& args) {
     Setup::MaxBatchSizeRequest request =
       batchSizeScheme == BatchSizeScheme::EXACT ? Setup::MaxBatchSizeRequest::explicitSize(fixedBatchSize) :
       batchSizeScheme == BatchSizeScheme::HALF_THREADS ? Setup::MaxBatchSizeRequest::explicitSize(computeHalfBatchSize(backendPolicy, maxNumThreads)) :
+      FastCudaConfig::enabled ? Setup::MaxBatchSizeRequest::explicitSize(sizing.batchFor(maxNumThreads)) :
       Setup::MaxBatchSizeRequest::fromConcurrency();
     nnEval = createNNEval(maxNumThreads, request, *sgf, modelFile, logger, cfg, params, warmupForTiming);
     maxNumThreadsForCurrentNNEval = maxNumThreads;
   };
   auto getDesiredBatchSize = [&](int currentNumThreads) {
     testAssert(nnEval != NULL);
+    if(FastCudaConfig::enabled && usesBackendDefaultSizing(batchSizeScheme))
+      return sizing.batchFor(currentNumThreads);
     return computeDesiredBatchSize(batchSizeScheme, fixedBatchSize, backendPolicy, nnEval, currentNumThreads);
   };
   // Put the evaluator in the state a fresh run at this thread count would have. How much must be
@@ -408,6 +421,8 @@ int MainCmds::benchmark(const vector<string>& args) {
     }
     respawnEigenServerThreadsForNumThreads(nnEval,logger,params,*sgf,backendPolicy,numThreads);
     nnEval->setMaxRowsToSendPerBatch(desiredBatchSize);
+    if(FastCudaConfig::enabled)
+      cout << "FastCUDA numSearchThreads=" << numThreads << " nnMaxBatchSize=" << desiredBatchSize << endl;
   };
 
   if(!autoTuneThreads) {

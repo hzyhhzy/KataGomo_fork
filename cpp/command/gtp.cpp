@@ -1,3 +1,4 @@
+#include "../program/fastcudaconfig.h"
 #include "../core/global.h"
 #include "../core/commandloop.h"
 #include "../core/config_parser.h"
@@ -2389,6 +2390,7 @@ int MainCmds::gtp(const vector<string>& args) {
     initialRules.komi = forcedKomi;
   }
 
+  FastCudaConfig(cfg).fillMissing(cfg,true);
   const bool hasHumanModel = humanModelFile != "";
 
   auto loadParams = [&hasHumanModel](ConfigParser& config, SearchParams& genmoveOut, SearchParams& analysisOut) {

@@ -219,9 +219,12 @@ NNEvaluator::NNEvaluator(
 
   if(!debugSkipNeuralNet) {
     vector<int> gpuIdxs = gpuIdxByServerThread;
+#if !defined(USE_FASTCUDA_BACKEND) && !defined(KATAGO_FASTCUDA)
+    // FastCUDA needs the multiplicity of each GPU for its concurrency plans.
     std::sort(gpuIdxs.begin(), gpuIdxs.end());
     auto last = std::unique(gpuIdxs.begin(), gpuIdxs.end());
     gpuIdxs.erase(last,gpuIdxs.end());
+#endif
     loadedModel = NeuralNet::loadModelFile(modelFileName,expectedSha256);
     const ModelDesc& desc = NeuralNet::getModelDesc(loadedModel);
     internalModelName = desc.name;

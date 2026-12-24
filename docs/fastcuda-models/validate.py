@@ -110,6 +110,7 @@ def measure(exe, work, model, path, batch, streams, iterations, all_batches=Fals
     ref = path == "fp32"
     cfg = work / "benchmark.cfg"
     cfg.write_text(f"""numNNServerThreadsPerModel = {streams}
+stream = 1
 nnMaxBatchSize = 64
 nnCacheSizePowerOfTwo = 16
 nnMutexPoolSizePowerOfTwo = 14

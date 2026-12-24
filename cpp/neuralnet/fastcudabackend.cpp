@@ -536,21 +536,9 @@ struct ComputeContext {
       throw StringError("FastCUDA Go backend requires nnXLen <= 19 and nnYLen <= 19");
 
     tuning = fc::tuneSettings(fc::readTuneMode(cfg),home);
-    std::set<int> distinctGpus;
-    for(int g : gpuIdxs) {
-      const int idx = (g < 0) ? 0 : g;
-      streamsPerGpu[idx] += 1;
-      distinctGpus.insert(idx);
-    }
-    if(cfg.contains("numNNServerThreadsPerModel")) {
-      const int totalThreads = cfg.getInt("numNNServerThreadsPerModel", 1, 1024);
-      const int nDev = std::max(1, (int)distinctGpus.size());
-      const int perGpu = std::max(1, (totalThreads + nDev - 1) / nDev);
-      for(int idx : distinctGpus) {
-        if(streamsPerGpu[idx] < perGpu)
-          streamsPerGpu[idx] = perGpu;
-      }
-    }
+    // Count the resolved worker assignments, including uneven device maps.
+    for(int g : gpuIdxs)
+      streamsPerGpu[g < 0 ? 0 : g]++;
 
     const char* envMode = std::getenv("KATAGO_FASTCUDA_MODE");
     if(envMode != nullptr && envMode[0] != '\0') {

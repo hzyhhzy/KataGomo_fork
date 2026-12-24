@@ -4,6 +4,53 @@
 
 分支 `Go2026-fastcuda`，原版 `1b856e831`，实测代码 `3e1172f19`。同一个 Linux 可执行文件包含 SM86、SM89、SM120a 代码。
 
+## FastCUDA 的 stream 和动态 batch
+
+`stream` 是每个逻辑 NN server 启动的推理线程数，默认 2。每个推理线程使用独立的 CUDA 流。`numNNServerThreadsPerModel` 仍按配置里要列出的 GPU 数填写，每张卡指定一次。引擎先解析设备，再按流数重复整组映射。以下配置在两张卡上创建四个推理线程，设备顺序为 0、1、0、1。
+
+```ini
+numNNServerThreadsPerModel = 2
+cudaDeviceToUseThread0 = 0
+cudaDeviceToUseThread1 = 1
+stream = 2
+nnMaxBatchSize = 16
+```
+
+**迁移旧配置**时，如果之前已把同一张卡写了两次，请去掉重复项并改回每卡一个逻辑 server。也可直接加 `stream = 1` 保持原来的推理线程数。旧配置缺少 `stream` 时也会应用默认的两流。展开后最多 1024 个推理线程。
+
+GTP 启动时以 G 表示展开前的 `numNNServerThreadsPerModel`（默认 1），S 表示 `stream`，B 表示每流的 `nnMaxBatchSize`，T 表示 `numSearchThreads`。
+
+| 显式设置 | 引擎补齐的值 |
+|---|---|
+| 都没设 | B = 16，再按下一行求 T |
+| 只设 B | T = (S × G + 1) × B + 4 × G |
+| 只设 T | B = (T − 4 × G) / (S × G + 1)，向下取偶数，最小 4 |
+| B 和 T 都设了 | 原值生效 |
+
+单卡双流默认使用 52 个搜索线程，示例中的双卡双流使用 88 个。如果沿用示例配置中已有的 `numSearchThreads`，该值仍然生效。要自动计算线程数，请注释掉这一行。推导出的线程数需在引擎允许的 1～4096 范围内。
+
+`benchmark` 用本轮实际测试的线程数计算 B。设了 `nnMaxBatchSize` 时，各档沿用这个上限。启动日志中会打印每档的 T 和 B。围棋版的命令行选项 `-fixed-batch-size` 或 `-half-batch-size` 优先于配置文件。
+
+围棋 FastCUDA 按实际送入的行数推理。对显式指定 batch 的 `benchmarknn`，每个展开后的推理线程独立处理该大小的批次。
+
+可在仓库根目录执行 `python docs/fastcuda-20261221/check_batch.py /path/to/katago /path/to/model.bin.gz`，用一张卡检查 GTP 补齐规则、多个逻辑 server 的展开和 benchmark 切档。脚本运行短搜索，不比较速度。
+
+### 配置与批次验证 · 2026-12-24
+
+在 RTX 4060（Windows）和 RTX 5090（Linux）各用一张卡运行 GTP 和 `benchmark`，模型为围棋 B11，19×19。使用 `fastcudaTuneMode = 1`，双流配置下得到以下结果。5090 上有其他任务同时运行，只检查功能和输出。
+
+| 输入 | 验证结果 |
+|---|---|
+| GTP 省略 T 和 B | T = 52，B = 16 |
+| GTP 只设 B = 24 | T = 76 |
+| GTP 只设 T = 64 或 20 | B 分别为 20 和 4 |
+| GTP 同时设 T = 20、B = 32，另设 `stream = 1` | 保留两个显式值，启动一个推理线程 |
+| `benchmark -t 12,34,64`，未指定 B | 依次使用上限 4、10、20 |
+| 相同命令，配置中指定 B = 8 | 三档上限均为 8 |
+| 配置 B = 8，另传 `-fixed-batch-size 6` | 三档上限均为 6 |
+
+多卡部分单独用配置代码模拟了 1、2、6、8、10 个设备槽位，每槽 1、2、3 流，核对了设备映射顺序及 1～4096 个搜索线程的反算结果。本轮未实测多张物理显卡并行运行。
+
 ## FastCUDA 调优模式
 
 `fastcudaTuneMode` 是运行时配置。新版引擎在未指定调优选项时默认使用模式 2。可以在配置文件中写 `fastcudaTuneMode = 2`，或在启动命令末尾加 `-override-config fastcudaTuneMode=3` 临时切换，无需重新编译。
@@ -120,8 +167,7 @@ MODEL=kata1-tf3-b11c768-s12802M-d6703M.bin.gz
 cfg=$(mktemp)
 trap 'rm -f "$cfg"' EXIT
 printf '%s\n' 'nnCacheSizePowerOfTwo = 18' 'nnMutexPoolSizePowerOfTwo = 15' 'nnRandomize = false' > "$cfg"
-printf 'numNNServerThreadsPerModel = %s\nnnMaxBatchSize = 64\n' "$S" >> "$cfg"
-for ((i=0;i<S;i++)) ; do printf 'gpuToUseThread%s = 0\n' "$i" >> "$cfg" ; done
+printf 'numNNServerThreadsPerModel = 1\ngpuToUseThread0 = 0\nstream = %s\nnnMaxBatchSize = 64\n' "$S" >> "$cfg"
 ./build-fastcuda/katago benchmarknn -config "$cfg" -model "$MODEL" -batch-size "$B" \
   -boardsize 19 -require-exact-nnlen -warmup 24 -iterations 128 -json
 ```

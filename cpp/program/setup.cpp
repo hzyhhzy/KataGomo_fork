@@ -1,3 +1,4 @@
+#include "../program/fastcudaconfig.h"
 #include "../program/setup.h"
 
 #include "../core/datetime.h"
@@ -329,6 +330,9 @@ Setup::LoadedNNEvaluators Setup::initializeNNEvaluators(
       });
       gpuIdxByServerThread.push_back(gpuKey.size() > 0 ? cfg.getInt(gpuKey,0,1023) : -1);
     }
+
+    FastCudaConfig(cfg).expand(gpuIdxByServerThread);
+    numNNServerThreadsPerModel = (int)gpuIdxByServerThread.size();
 
     string homeDataDirOverride = loadHomeDataDirOverride(cfg);
 
