@@ -535,7 +535,7 @@ struct ComputeContext {
     if(nnXLen <= 0 || nnYLen <= 0 || nnXLen > 19 || nnYLen > 19)
       throw StringError("FastCUDA Go backend requires nnXLen <= 19 and nnYLen <= 19");
 
-    tuning = fc::tuneSettings(fc::readTuneMode(cfg),home);
+    tuning = fc::tuneSettings(fc::readTuneMode(cfg),home,logger);
     // Count the resolved worker assignments, including uneven device maps.
     for(int g : gpuIdxs)
       streamsPerGpu[g < 0 ? 0 : g]++;

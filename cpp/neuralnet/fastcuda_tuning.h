@@ -7,6 +7,7 @@
 #include <vector>
 
 class ConfigParser;
+class Logger;
 
 namespace fc {
 enum class TuneMode { Preset = 1, Cached = 2, Always = 3 };
@@ -15,14 +16,16 @@ TuneMode readTuneMode(ConfigParser& cfg);
 struct TuneSettings {
   TuneMode mode = TuneMode::Cached;
   std::string directory;
+  Logger* logger = nullptr;
   bool enabled() const { return mode != TuneMode::Preset; }
 };
-TuneSettings tuneSettings(TuneMode mode, const std::string& home);
+TuneSettings tuneSettings(TuneMode mode, const std::string& home, Logger* logger);
 
 // Persist only bounded integer choices. Never reload device handles, pointers,
 // opaque library descriptors or executable graphs from disk.
 struct TimingCache {
   std::string directory;
+  Logger* logger = nullptr;
   std::string identity;
   std::string deviceKey;
 

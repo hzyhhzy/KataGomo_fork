@@ -2,6 +2,7 @@
 #include "fastcuda_tuning.h"
 #include "../core/config_parser.h"
 #include "../core/fileutils.h"
+#include "../core/logger.h"
 #include "../core/makedir.h"
 #include "../core/sha2.h"
 #include "../dataio/homedata.h"
@@ -9,7 +10,6 @@
 #include <cuda_runtime.h>
 #include <cublasLt.h>
 #include <cstdlib>
-#include <cstdio>
 #include <fstream>
 #include <random>
 #include <sstream>
@@ -31,9 +31,10 @@ TuneMode readTuneMode(ConfigParser& cfg) {
   return TuneMode::Cached;
 }
 
-TuneSettings tuneSettings(TuneMode mode, const std::string& home) {
+TuneSettings tuneSettings(TuneMode mode, const std::string& home, Logger* logger) {
   TuneSettings settings;
   settings.mode = mode;
+  settings.logger = logger;
   if(mode == TuneMode::Cached) {
     try {
       const std::string dir = HomeData::getHomeDataDir(true,home) + "/fastcudacache";
@@ -41,10 +42,10 @@ TuneSettings tuneSettings(TuneMode mode, const std::string& home) {
       if(!FileUtils::isDirectory(dir))
         throw StringError("not a directory");
       settings.directory = dir;
-      std::fprintf(stderr,"FastCUDA timing cache: %s\n",dir.c_str());
     }
     catch(const std::exception& e) {
-      std::fprintf(stderr,"FastCUDA timing cache unavailable, tuning in memory: %s\n",e.what());
+      if(logger)
+        logger->write(std::string("FastCUDA timing cache unavailable, tuning in memory: ") + e.what());
     }
   }
   return settings;
@@ -61,16 +62,16 @@ std::string timingDigest(const std::string& value) {
   SHA2::get256(reinterpret_cast<const uint8_t*>(value.data()),value.size(),digest);
   return digest;
 }
-void traceTiming(const char* action, const std::string& file) {
+void traceTiming(Logger* logger, const char* action, const std::string& key) {
   const char* verbose = std::getenv("KATAGO_FASTCUDA_VERBOSE");
-  if(verbose && verbose[0] == '1')
-    std::fprintf(stderr,"[FC_CACHE] %s %s\n",action,file.c_str());
+  if(logger && verbose && verbose[0] == '1')
+    logger->write(std::string("[FC_CACHE] ") + action + " " + key);
 }
 }
 
 TimingCache::TimingCache(
   const TuneSettings& settings, int gpu, const std::string& profile, std::initializer_list<int> shape
-) {
+) : logger(settings.logger) {
   // If device identification fails, fall back to per-ordinal isolation.
   deviceKey = "gpu-" + std::to_string(gpu);
   if(!settings.enabled())
@@ -79,7 +80,8 @@ TimingCache::TimingCache(
   int driver = 0, runtime = 0;
   if(cudaGetDeviceProperties(&prop,gpu) != cudaSuccess ||
      cudaDriverGetVersion(&driver) != cudaSuccess || cudaRuntimeGetVersion(&runtime) != cudaSuccess) {
-    std::fprintf(stderr,"FastCUDA timing cache disabled, could not identify GPU %d\n",gpu);
+    if(logger)
+      logger->write("FastCUDA timing cache disabled, could not identify GPU " + std::to_string(gpu));
     return;
   }
   // Bump the schema when candidate numbering, layouts or search spaces change.
@@ -120,14 +122,17 @@ std::vector<int> TimingCache::read(const std::string& tag, std::initializer_list
       if(value < 0 || value >= limit)
         return {};
     }
-    traceTiming("reuse",key);
+    traceTiming(logger,"reuse",key);
     return it->second;
   }
   const std::string path = directory + "/" + key + ".timing";
   try {
     std::ifstream in;
-    if(!FileUtils::tryOpen(in,path,std::ios::binary))
+    if(!FileUtils::tryOpen(in,path,std::ios::binary)) {
+      if(logger)
+        logger->write("Creating new FastCUDA timing cache at " + path);
       return {};
+    }
     char buf[2048];
     in.read(buf,sizeof(buf));
     if(in.bad() || !in.eof() || in.gcount() < 66)
@@ -147,11 +152,13 @@ std::vector<int> TimingCache::read(const std::string& tag, std::initializer_list
     input >> std::ws;
     if(!input.eof())
       throw StringError("unexpected fields");
-    traceTiming("hit",path);
+    if(logger)
+      logger->write("Using existing FastCUDA timing cache at " + path);
     return values;
   }
   catch(const std::exception& e) {
-    std::fprintf(stderr,"Ignoring FastCUDA timing cache %s: %s\n",path.c_str(),e.what());
+    if(logger)
+      logger->write("Ignoring FastCUDA timing cache " + path + ": " + e.what());
     return {};
   }
 }
@@ -164,7 +171,7 @@ void TimingCache::save(const std::string& tag, std::initializer_list<int> values
     auto& memory = group<ProcessChoices>();
     std::lock_guard<std::mutex> lock(memory.mutex);
     memory.records[key] = values;
-    traceTiming("publish",key);
+    traceTiming(logger,"publish",key);
     return;
   }
   const std::string path = directory + "/" + key + ".timing";
@@ -185,12 +192,14 @@ void TimingCache::save(const std::string& tag, std::initializer_list<int> values
     if(!out)
       throw StringError("write failed");
     FileUtils::rename(tmp,path);
-    traceTiming("saved",path);
+    if(logger)
+      logger->write("Saved FastCUDA timing cache to " + path);
   }
   catch(const std::exception& e) {
     if(!tmp.empty())
       FileUtils::tryRemoveFile(tmp);
-    std::fprintf(stderr,"Could not save FastCUDA timing cache %s: %s\n",path.c_str(),e.what());
+    if(logger)
+      logger->write("Could not save FastCUDA timing cache " + path + ": " + e.what());
   }
 }
 }

@@ -69,7 +69,7 @@ GTP 启动时以 G 表示展开前的 `numNNServerThreadsPerModel`（默认 1）
 
 旧配置 `fastcudaAutoTune = false` 和 `true` 分别对应 1 和 3。两种键同时存在时以 `fastcudaTuneMode` 为准。第 3 档不更新第 2 档的文件。如需重新生成磁盘缓存，可用模式 2 指定新的 `homeDataDir`。
 
-开启 `KATAGO_FASTCUDA_VERBOSE=1` 可在标准错误查看 `[FC_CACHE]` 日志。模式 2 的磁盘写入和命中分别标为 `saved` 和 `hit`，模式 3 的进程内发布和复用分别标为 `publish` 和 `reuse`。
+FastCUDA 缓存日志由引擎的 Logger 统一输出。模式 2 新建、保存、命中或忽略损坏的缓存时，日志会包含完整文件路径和文件名。可用 `logFile` 记录到文件，或用 `logToStderr = true` 在标准错误查看。关闭终端日志不会影响缓存读写。模式 3 开启 `KATAGO_FASTCUDA_VERBOSE=1` 后，进程内的 `[FC_CACHE] publish` 和 `reuse` 日志也由 Logger 输出。
 
 ## B11 启动与吞吐复测
 
