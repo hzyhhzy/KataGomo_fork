@@ -47,6 +47,21 @@ void checkLt(cublasStatus_t st, const char* file, int line) {
 #define FC_CHECK_CUDA(x) checkCuda((x), __FILE__, __LINE__)
 #define FC_CHECK_LT(x)   checkLt((x), __FILE__, __LINE__)
 
+// Measure the same workload without graph capture when replay is disabled.
+template<typename Fn>
+float timeDirect(cudaStream_t stream, cudaEvent_t e0, cudaEvent_t e1, int reps, Fn&& run) {
+  run();
+  FC_CHECK_CUDA(cudaStreamSynchronize(stream));
+  FC_CHECK_CUDA(cudaEventRecord(e0, stream));
+  for (int r = 0; r < reps; r++) run();
+  FC_CHECK_CUDA(cudaEventRecord(e1, stream));
+  FC_CHECK_CUDA(cudaEventSynchronize(e1));
+  float ms = 0.0f;
+  FC_CHECK_CUDA(cudaEventElapsedTime(&ms, e0, e1));
+  return ms;
+}
+
+
 inline cudaError_t fcGraphInstantiate(cudaGraphExec_t* exec, cudaGraph_t graph) {
 #if CUDART_VERSION >= 12000
   return cudaGraphInstantiate(exec, graph, 0);
@@ -6372,6 +6387,14 @@ struct BlkGemmPlan {
       if (cublasLtMatmul(lt, desc, &alpha, dummyB, layA, dummyA, layB, &betaVal, dummyC, layC, dummyC, layC, &res[i].algo, ws, wsSize, st) != CUBLAS_STATUS_SUCCESS)
         continue;
       if (cudaStreamSynchronize(st) != cudaSuccess) { (void)cudaGetLastError(); continue; }
+      if (!disk.useCudaGraphs) {
+        const float ms = timeDirect(st, e0, e1, 3, [&]() {
+          for (int r = 0; r < 6; r++)
+            FC_CHECK_LT(cublasLtMatmul(lt, desc, &alpha, dummyB, layA, dummyA, layB, &betaVal, dummyC, layC, dummyC, layC, &res[i].algo, ws, wsSize, st));
+        });
+        if (ms < bestMs) { bestMs = ms; bestIdx = i; }
+        continue;
+      }
       cudaGraph_t g = nullptr;
       cudaGraphExec_t inst = nullptr;
       if (cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { (void)cudaGetLastError(); continue; }
@@ -7484,6 +7507,10 @@ struct FastCudaFullEngineImpl {
     FC_CHECK_CUDA(cudaStreamSynchronize(stream));
     cudaGraph_t g = nullptr;
     cudaGraphExec_t inst = nullptr;
+    if (!disk.useCudaGraphs)
+      return timeDirect(stream, e0, e1, reps, [&]() {
+        for (int l = 0; l < nL; l++) fn(*weights->allInner[(size_t)l]);
+      });
     FC_CHECK_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
     for (int l = 0; l < nL; l++) fn(*weights->allInner[(size_t)l]);
     FC_CHECK_CUDA(cudaStreamEndCapture(stream, &g));
@@ -7508,6 +7535,10 @@ struct FastCudaFullEngineImpl {
     FC_CHECK_CUDA(cudaStreamSynchronize(stream));
     cudaGraph_t g = nullptr;
     cudaGraphExec_t inst = nullptr;
+    if (!disk.useCudaGraphs)
+      return timeDirect(stream, e0, e1, reps, [&]() {
+        for (int b = 0; b < nB; b++) fn(weights->blocks[(size_t)b]);
+      });
     FC_CHECK_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
     for (int b = 0; b < nB; b++) fn(weights->blocks[(size_t)b]);
     FC_CHECK_CUDA(cudaStreamEndCapture(stream, &g));
@@ -7531,6 +7562,10 @@ struct FastCudaFullEngineImpl {
     cudaGraphExec_t inst = nullptr;
     enqueueOuterBlocks(curB, bp, tv, 1, stream);
     FC_CHECK_CUDA(cudaStreamSynchronize(stream));
+    if (!disk.useCudaGraphs)
+      return timeDirect(stream, e0, e1, reps, [&]() {
+        enqueueOuterBlocks(curB, bp, tv, nb, stream);
+      });
     FC_CHECK_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
     enqueueOuterBlocks(curB, bp, tv, nb, stream);
     FC_CHECK_CUDA(cudaStreamEndCapture(stream, &g));
@@ -8235,6 +8270,7 @@ struct FastCudaFullEngineImpl {
               }
             };
             runAll(); FC_CHECK_CUDA(cudaStreamSynchronize(stream));
+            if (!disk.useCudaGraphs) return timeDirect(stream, e0, e1, 3, runAll);
             FC_CHECK_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
             runAll();
             FC_CHECK_CUDA(cudaStreamEndCapture(stream, &g));
@@ -8549,7 +8585,7 @@ struct FastCudaFullEngineImpl {
     }
     // After planning, the graph, stream and scratch buffers are worker-local.
 
-    if (isWarmup) {
+    if (isWarmup || !disk.useCudaGraphs) {
       enqueueForward(actualB, bp, stream);
       return;
     }

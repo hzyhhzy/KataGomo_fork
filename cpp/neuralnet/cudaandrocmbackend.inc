@@ -5971,6 +5971,10 @@ ComputeContext* NeuralNet::createComputeContext(
     cfg.contains("cudaUseFusedFFN") ? cfg.getEnabled("cudaUseFusedFFN") : enabled_t::Auto;
   context->useCudaGraphsMode =
     cfg.contains("cudaUseCudaGraphs") ? cfg.getEnabled("cudaUseCudaGraphs") : enabled_t::Auto;
+#ifdef KATAGO_FASTCUDA
+  if(context->useCudaGraphsMode == enabled_t::Auto)
+    context->useCudaGraphsMode = enabled_t::False;
+#endif
   context->mmaAttentionFP16Accum =
     cfg.contains("cudaMmaAttentionFP16Accum") ? cfg.getBool("cudaMmaAttentionFP16Accum") : true;
 #if defined(KATAGO_FASTCUDA) && !defined(DEBUG_INTERMEDIATE_VALUES)

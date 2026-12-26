@@ -536,6 +536,7 @@ struct ComputeContext {
       throw StringError("FastCUDA Go backend requires nnXLen <= 19 and nnYLen <= 19");
 
     tuning = fc::tuneSettings(fc::readTuneMode(cfg),home,logger);
+    tuning.useCudaGraphs = cfg.contains("cudaUseCudaGraphs") && cfg.getEnabled("cudaUseCudaGraphs") == enabled_t::True;
     // Count the resolved worker assignments, including uneven device maps.
     for(int g : gpuIdxs)
       streamsPerGpu[g < 0 ? 0 : g]++;
@@ -620,6 +621,7 @@ struct ComputeHandle {
         "FastCUDA SM" + Global::intToString(prop.major) + Global::intToString(prop.minor) +
         " (" + string(prop.name) + ") initialized: gpu=" + Global::intToString(gpuIdx) +
         " nnBuf=" + Global::intToString(nnXLen) + "x" + Global::intToString(nnYLen) +
+        " cudaUseCudaGraphs=" + string(ctx->tuning.useCudaGraphs ? "true" : "false") +
         " tuneMode=" + Global::intToString((int)ctx->tuning.mode) +
         " maxB=" + Global::intToString(maxBatchSize) +
         " streams=" + Global::intToString(concurrentStreams) +

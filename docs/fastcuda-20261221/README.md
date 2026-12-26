@@ -51,6 +51,12 @@ GTP 启动时以 G 表示展开前的 `numNNServerThreadsPerModel`（默认 1）
 
 多卡部分单独用配置代码模拟了 1、2、6、8、10 个设备槽位，每槽 1、2、3 流，核对了设备映射顺序及 1～4096 个搜索线程的反算结果。本轮未实测多张物理显卡并行运行。
 
+## CUDA Graph
+
+FastCUDA 默认关闭 CUDA Graph。省略配置、写 `cudaUseCudaGraphs = false` 或 `cudaUseCudaGraphs = auto` 都直接执行推理。要开启，在 cfg 中写 `cudaUseCudaGraphs = true`，或在启动命令末尾加 `-override-config cudaUseCudaGraphs=true`。围棋 FastCUDA 构建的原生 CUDA 回退路径也默认关闭。参与分布式自对弈时，contribute 始终关闭此选项。
+
+关闭时，FastCUDA 自动调优直接提交计算并使用 CUDA 事件计时。调优模式、流数和批量上限仍可独立设置。两种执行方式使用不同的调优缓存，第一次切换时可能重新调优。FastCUDA 专用路径的初始化日志显示实际的 `cudaUseCudaGraphs` 值。
+
 ## FastCUDA 调优模式
 
 `fastcudaTuneMode` 是运行时配置。新版引擎在未指定调优选项时默认使用模式 2。可以在配置文件中写 `fastcudaTuneMode = 2`，或在启动命令末尾加 `-override-config fastcudaTuneMode=3` 临时切换，无需重新编译。
@@ -73,7 +79,7 @@ FastCUDA 缓存日志由引擎的 Logger 统一输出。模式 2 新建、保存
 
 ## B11 启动与吞吐复测
 
-调优开关控制 B11 专属路径。B10、通用路径和原生 CUDA 回退不使用这个调优器。初始化会按配置的最大 batch 从大到小准备执行计划，同一批量档位复用选核结果。例如 32×2 下，这台机器只计时 32、16、8、4、1 五个档位。每个线程仍需自己的执行计划和 CUDA Graph。普通 GTP 可按需创建图，计时选核不会延后到首手。
+调优开关控制 B11 专属路径。B10、通用路径和原生 CUDA 回退不使用这个调优器。初始化会按配置的最大 batch 从大到小准备执行计划，同一批量档位复用选核结果。例如 32×2 下，这台机器只计时 32、16、8、4、1 五个档位。每个线程仍需自己的执行计划。开启 CUDA Graph 后，普通 GTP 可按需创建图，计时选核不会延后到首手。
 
 10 张 RTX 3080（每卡 200 W），19×19 B11，batch 32，每卡两流，750 搜索线程。每行启动独立 GTP 进程，等 `name` 返回后在空棋盘上执行 10000 visits 的 `genmove b`。单位为秒，默认启动均未指定调优选项。
 

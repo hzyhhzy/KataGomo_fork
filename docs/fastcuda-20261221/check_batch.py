@@ -37,13 +37,15 @@ def check(engine, model, work, verbose):
         assert f"Using {t} CPU thread(s) for search" in log, log[-1800:]
         lines = [x for x in log.splitlines() if "FastCUDA SM" in x and "initialized:" in x]
         assert len(lines) == workers, lines
+        graphs = "true" if settings.get("cudaUseCudaGraphs") == "true" else "false"
+        assert all(f"cudaUseCudaGraphs={graphs} " in x for x in lines), lines
         assert all(f"streams={workers} " in x and re.search(rf"\b(?:max)?B={b}\b", x) for x in lines), lines
         print("GTP", settings, "=>", t, b, workers, "OK", flush=True)
 
     gtp(52, 16)
-    gtp(76, 24, nnMaxBatchSize=24)
-    gtp(64, 20, numSearchThreads=64)
-    gtp(20, 4, numSearchThreads=20)
+    gtp(76, 24, nnMaxBatchSize=24, cudaUseCudaGraphs="true")
+    gtp(64, 20, numSearchThreads=64, cudaUseCudaGraphs="false")
+    gtp(20, 4, numSearchThreads=20, cudaUseCudaGraphs="auto")
     gtp(20, 32, 1, fastcudaNumStreams=1, numSearchThreads=20, nnMaxBatchSize=32)
     gtp(48, 8, 4, fastcudaNumStreams=2, numNNServerThreadsPerModel=2, cudaDeviceToUseThread1=0, nnMaxBatchSize=8)
     gtp(29, 6, 3, fastcudaNumStreams=3, numSearchThreads0=29)

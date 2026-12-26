@@ -14,6 +14,7 @@ enum class TuneMode { Preset = 1, Cached = 2, Always = 3 };
 TuneMode readTuneMode(ConfigParser& cfg);
 
 struct TuneSettings {
+  bool useCudaGraphs = false;
   TuneMode mode = TuneMode::Cached;
   std::string directory;
   Logger* logger = nullptr;
@@ -24,6 +25,7 @@ TuneSettings tuneSettings(TuneMode mode, const std::string& home, Logger* logger
 // Persist only bounded integer choices. Never reload device handles, pointers,
 // opaque library descriptors or executable graphs from disk.
 struct TimingCache {
+  bool useCudaGraphs = false;
   std::string directory;
   Logger* logger = nullptr;
   std::string identity;

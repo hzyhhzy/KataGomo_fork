@@ -71,9 +71,11 @@ void traceTiming(Logger* logger, const char* action, const std::string& key) {
 
 TimingCache::TimingCache(
   const TuneSettings& settings, int gpu, const std::string& profile, std::initializer_list<int> shape
-) : logger(settings.logger) {
+) : useCudaGraphs(settings.useCudaGraphs), logger(settings.logger) {
   // If device identification fails, fall back to per-ordinal isolation.
-  deviceKey = "gpu-" + std::to_string(gpu);
+  // Direct launches and graph replay can favor different kernels.
+  const char* suffix = useCudaGraphs ? "" : "-direct";
+  deviceKey = "gpu-" + std::to_string(gpu) + suffix;
   if(!settings.enabled())
     return;
   cudaDeviceProp prop{};
@@ -89,7 +91,7 @@ TimingCache::TimingCache(
   std::ostringstream desc;
   desc << prop.name << '|' << prop.major << '.' << prop.minor
        << '|' << prop.multiProcessorCount << '|' << prop.l2CacheSize << '|' << prop.sharedMemPerBlockOptin;
-  deviceKey = desc.str();
+  deviceKey = desc.str() + suffix;
   desc.str("");
   desc << "v1|" << profile << '|' << deviceKey
        << '|' << CUDART_VERSION << '|' << driver << '|' << runtime << '|' << cublasLtGetVersion();
